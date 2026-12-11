@@ -1215,6 +1215,8 @@ def stub_bug_and_repo(monkeypatch, flag: str, repo_exists: bool, *, status="NEW"
                       nvr="1.0.23-1"):
     """The Bugzilla ticket, the SRPM it posted, and whether dist-git has the repository."""
     def rest(path):
+        if path.startswith("bug/2401234") and not path.endswith("/comment") and "include_fields=flags" not in path:
+            assert "creator" in path  # Bugzilla omits it unless requested; comment authors are checked below
         if path.endswith("/comment"):
             return {"bugs": {"2401234": {"comments": [
                 {"creator": "me@example.com",
@@ -1751,6 +1753,7 @@ def test_an_update_names_the_bugs_it_closes(tmp_path, monkeypatch):
     assert rd.sidetag.update_bugs(pkgs) == [111, 222, 2401234]
     # every search is limited to tickets that are not closed
     assert all("bug_status=NEW" in q for q in asked)
+    assert all("bug_status=POST" in q for q in asked)
 
     # a review ticket already closed is not named
     monkeypatch.setattr(rd.reviewstatus, "bz_rest", lambda path: {"bugs": []})

@@ -184,7 +184,7 @@ def submit_stage(
     return tasks
 
 
-OPEN_STATES = ["NEW", "ASSIGNED", "MODIFIED", "ON_QA", "RELEASE_PENDING"]
+OPEN_STATES = ["NEW", "ASSIGNED", "MODIFIED", "ON_QA", "RELEASE_PENDING", "POST"]
 
 
 def open_bugs(**query) -> list[dict]:
