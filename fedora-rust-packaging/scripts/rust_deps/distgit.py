@@ -543,7 +543,7 @@ def request_repo(pkg: packages.LocalPackage, dry_run: bool) -> bool:
             return False
         bug = found["id"]
     bug = reviewstatus.bz_rest(
-        f"bug/{bug}?include_fields=id,summary,status,resolution,flags"
+        f"bug/{bug}?include_fields=id,summary,status,resolution,creator,flags"
     )["bugs"][0]
     flag, _ = reviewstatus.review_flag(bug)
     if flag != "+":
@@ -553,7 +553,7 @@ def request_repo(pkg: packages.LocalPackage, dry_run: bool) -> bool:
         )
         return False
     # a CLOSED ticket with fedora-review+ is done, rejected, or a duplicate: never a new request
-    if bug["status"] not in ("NEW", "ASSIGNED", "MODIFIED", "RELEASE_PENDING"):
+    if bug["status"] not in ("NEW", "ASSIGNED", "MODIFIED", "RELEASE_PENDING", "POST"):
         util.action(
             f"{pkg.crate}: ticket {bug['id']} is {bug['status']}"
             f" {bug['resolution'] or ''}; read it before requesting a repository"
