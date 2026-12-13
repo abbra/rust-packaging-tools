@@ -3324,3 +3324,277 @@ def test_posted_srpm_matches_and_tui_fixes(tmp_path):
     steps = rd.tui_actions.follow_ups(tmp_path, ["bar@=0.2.0"], after="init")
     assert steps and steps[0][1] == ["bar"]
 
+
+def test_tui_ux_board_palette_settings_explain_and_run(tmp_path, monkeypatch, tui_cache):
+    pytest.importorskip("textual")
+    from textual.widgets import ContentSwitcher, Input, OptionList
+
+    # two packages in different stages: alpha (tests-todo), beta (srpm?)
+    d1 = make_package(tmp_path, "alpha", "rust-alpha", "1.0.0")
+    (d1 / "rust2rpm.toml").write_text('[tests]\nrun = ["lib"]\ncomments = ["TODO: explain why doc is disabled"]\n')
+    d2 = make_package(tmp_path, "beta", "rust-beta", "2.0.0")
+    (d2 / "rust2rpm.toml").write_text('[tests]\nrun = true\ncomments = []\n')
+    # create a trial log for alpha so ExplainScreen 'v' can open it
+    trial_dir = rd.config.CACHE_DIR / "trial"
+    trial_dir.mkdir(parents=True, exist_ok=True)
+    (trial_dir / "alpha.log").write_text("test result: FAILED. 0 passed; 1 failed\n")
+
+    monkeypatch.setenv("RUST_DEPS_FAS", "testfas")
+    monkeypatch.setenv("RUST_DEPS_DIST_GIT", str(tmp_path / "distgit"))
+    app_class = rd.tui_app.make_tui_app()
+
+    async def drive():
+        app = app_class(tmp_path)
+        async with app.run_test(size=(100, 35)) as pilot:
+            await pilot.pause()
+            board = app.screen
+            # Left/Right switch focus between #stages and #pkgs
+            await pilot.press("left")
+            assert app.focused is board.query_one("#stages")
+            await pilot.press("right")
+            assert app.focused is board.query_one("#pkgs")
+
+            # 'e' hides empty stages
+            before_count = board.query_one("#stages", OptionList).option_count
+            await pilot.press("e")
+            await pilot.pause()
+            assert board.hide_empty is True
+            assert board.query_one("#stages", OptionList).option_count < before_count
+            await pilot.press("e")
+            await pilot.pause()
+            assert board.hide_empty is False
+
+            # 'a' selects all, 'c' clears selection
+            await pilot.press("a")
+            assert len(board.query_one("#pkgs").selected) == 1
+            await pilot.press("c")
+            assert len(board.query_one("#pkgs").selected) == 0
+
+            # '/' filter: searching for beta while on tests-todo shows 0 matches and
+            # pressing Enter switches to All packages where beta is found
+            await pilot.press("slash")
+            assert app.focused is board.query_one("#filter", Input)
+            board.query_one("#filter", Input).value = "beta"
+            await pilot.pause()
+            assert "0 / 1 matching" in _static_text(board.query_one("#stage-title"))
+            await pilot.press("enter")
+            await pilot.pause()
+            assert board.stage == ""
+            assert [p.crate for p in board.stage_packages()] == ["beta"]
+            await pilot.press("escape")
+            await pilot.pause()
+            assert board.query_one("#filter", Input).value == ""
+            assert board.query_one("#filter", Input).display is False
+
+            # '?' CommandMenu live filtering selects sidetag and shows [remote] badge
+            await pilot.press("question_mark")
+            await pilot.pause()
+            menu = app.screen
+            menu.query_one("#menu-filter", Input).value = "sidetag"
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.screen.action.cmd == "sidetag"
+            assert "[remote]" in _static_text(app.screen.query_one("#sheet-title"))
+
+            # Settings button from ActionSheet + Ctrl+G env detection
+            await pilot.click("#settings")
+            await pilot.pause()
+            settings_screen = app.screen
+            await pilot.press("ctrl+g")
+            await pilot.pause()
+            assert settings_screen.query_one("#set-fas", Input).value == "testfas"
+            assert settings_screen.query_one("#set-dist_git_dir", Input).value == str(tmp_path / "distgit")
+            await pilot.press("escape")
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # ExplainScreen Ctrl+L opens trial log in LogScreen
+            app.open_action("explain-skips", ["alpha"])
+            await pilot.pause()
+            await pilot.press("ctrl+l")
+            await pilot.pause()
+            assert app.screen.__class__.__name__ == "LogScreen"
+            await pilot.press("escape")
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # RunScreen: l -> log, / -> search, Esc closes search, l returns to summary, e edits
+            app.push_screen(app_class.RunScreen(rd.tui_actions.ACTIONS["order"], ["alpha"], ["alpha"]))
+            await pilot.pause()
+            run = app.screen
+            assert await _until(pilot, lambda: not run.running)
+            await pilot.press("l")
+            await pilot.pause()
+            assert run.query_one("#run-view", ContentSwitcher).current == "run-log"
+            await pilot.press("slash")
+            await pilot.pause()
+            assert run.query_one("#log-search", Input).display is True
+            await pilot.press("escape")
+            await pilot.pause()
+            assert run.query_one("#log-search", Input).display is False
+            assert run.query_one("#run-view", ContentSwitcher).current == "run-log"
+            await pilot.press("l")
+            await pilot.pause()
+            assert run.query_one("#run-view", ContentSwitcher).current == "run-summary"
+            # 'e' switches to ActionSheet for edit & re-run
+            await pilot.press("e")
+            await pilot.pause()
+            assert app.screen.__class__.__name__ == "ActionSheet"
+            assert app.screen.action.cmd == "order"
+
+    asyncio.run(drive())
+
+
+def test_dist_git_to_koji_build_lifecycle_and_stages(tmp_path, monkeypatch):
+    """After dist-git prepares and pushes a commit, the TUI stages advance from
+    dist-git-prepared -> koji, and koji-build submits via fedpkg build --nowait
+    and marks the package built."""
+    d = make_package(tmp_path, "foo", "rust-foo", "1.0.0")
+    (d / "rust2rpm.toml").write_text('[tests]\nrun = true\ncomments = []\n')
+    (d / "rust-foo-1.0.0-1.fc45.src.rpm").write_text("")
+    (d / rd.config.DIST_GIT_FILE).write_text('package = "rust-foo"\nbranch = "rawhide"\ncommit = "abc"\n')
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    pkg = rd.packages.local_packages(tmp_path)["foo"]
+    assert rd.tui_overview.tui_stage(pkg).name == "adopted"
+
+    # prepared but not pushed -> dist-git-prepared (action: dist-git-push)
+    state = {
+        "checkout": str(checkout),
+        "branch": "rawhide",
+        "target": "rawhide",
+        "first": True,
+        "version": "1.0.0",
+        "lookaside": [],
+        "pushed": False,
+    }
+    (d / rd.distgit.UPDATE_STATE).write_text(json.dumps(state))
+    assert rd.tui_overview.tui_stage(pkg).name == "dist-git-prepared"
+    assert rd.tui_overview.tui_stage(pkg).action == "dist-git-push"
+
+    # pushed but not built -> koji (action: koji-build)
+    state["pushed"] = True
+    (d / rd.distgit.UPDATE_STATE).write_text(json.dumps(state))
+    assert rd.tui_overview.tui_stage(pkg).name == "koji"
+    assert rd.tui_overview.tui_stage(pkg).action == "koji-build"
+
+    # run cmd_koji_build --wait with stubbed fedpkg/koji
+    monkeypatch.setattr(rd.sidetag.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(rd.build, "build_stages", lambda pkgs, root: [[pkg]])
+    monkeypatch.setattr(rd.sidetag, "dist_git_differs", lambda co, ref, p: None)
+    monkeypatch.setattr(
+        rd.distgit,
+        "git",
+        lambda co, *args, check=True: subprocess.CompletedProcess(
+            ["git", *args], 0, stdout="deadbeef\n", stderr=""
+        ),
+    )
+    ran = []
+
+    def fake_run(cmd, **kw):
+        ran.append((cmd, kw.get("cwd")))
+        if cmd[:2] == ["fedpkg", "build"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="Created task: 98765\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(rd.util, "run", fake_run)
+    args = rd.cli.build_parser().parse_args(["--root", str(tmp_path), "koji-build", "foo", "--wait"])
+    rd.sidetag.cmd_koji_build(args)
+    assert ran[0] == (["fedpkg", "build", "--nowait"], checkout)
+    assert ran[1] == (["koji", "watch-task", "98765"], None)
+    saved = json.loads((d / rd.distgit.UPDATE_STATE).read_text())
+    assert saved["built"] is True and saved["koji_task"] == 98765
+    # once built, checklist shows built in Koji and package leaves 'koji' stage
+    assert rd.tui_overview.tui_stage(pkg).name == "adopted"
+    assert any(m == "✓" and "built in Koji" in t for m, t in rd.tui_overview.package_checklist(pkg))
+
+
+def test_review_close_and_close_review_tui_stage(tmp_path, monkeypatch, capsys):
+    """After a new package is built in Rawhide, the TUI places it in 'close-review';
+    'review-close' verifies approval and Koji build, closes as CLOSED/NEXTRELEASE,
+    and records the closure so the package leaves 'close-review'."""
+    d = make_package(tmp_path, "zmij", "rust-zmij", "1.0.23")
+    (d / "rust2rpm.toml").write_text('[tests]\nrun = true\ncomments = []\n')
+    (d / "rust-zmij-1.0.23-1.fc45.src.rpm").write_text("")
+    (d / rd.config.DIST_GIT_FILE).write_text('package = "rust-zmij"\nbranch = "rawhide"\ncommit = "abc"\n')
+    (d / rd.reviewrequest.REQUEST_STATE).write_text(json.dumps({"bug": 2401234}) + "\n")
+    (d / rd.distgit.UPDATE_STATE).write_text(
+        json.dumps(
+            {
+                "checkout": str(tmp_path / "co"),
+                "branch": "rawhide",
+                "target": "rawhide",
+                "first": True,
+                "version": "1.0.23",
+                "lookaside": [],
+                "pushed": True,
+                "built": True,
+                "koji_target": "rawhide",
+                "koji_task": 55555,
+            }
+        )
+    )
+    pkg = rd.packages.local_packages(tmp_path)["zmij"]
+    assert rd.tui_overview.tui_stage(pkg).name == "close-review"
+    assert rd.tui_overview.tui_stage(pkg).action == "review-close"
+
+    bug_doc = {
+        "id": 2401234,
+        "summary": "Review Request: rust-zmij - fast float formatting",
+        "status": "RELEASE_PENDING",
+        "resolution": "",
+        "flags": [{"name": "fedora-review", "status": "+"}],
+    }
+    monkeypatch.setattr(rd.reviewstatus, "bz_rest", lambda path: {"bugs": [bug_doc]})
+
+    # refuses to close when Koji has no completed build yet
+    monkeypatch.setattr(rd.reviewrequest, "koji_latest_build", lambda name: None)
+    assert rd.reviewstatus.close_review_one(pkg, None, None, dry_run=True) is False
+
+    # dry-run previews closing with plain text (OSC 8 stripped)
+    monkeypatch.setattr(
+        rd.reviewrequest,
+        "koji_latest_build",
+        lambda name: "\033]8;;https://koji.fedoraproject.org/koji/buildinfo?buildID=1\033\\rust-zmij-1.0.23-1.fc45\033]8;;\033\\",
+    )
+    assert rd.reviewstatus.close_review_one(pkg, None, "thanks!", dry_run=True) is True
+    out = capsys.readouterr().out
+    assert "would close" in out and "CLOSED NEXTRELEASE" in out
+    assert "\033]8;;" not in out
+
+    # live close calls bz.update_bugs and updates review-request.json
+    updates = []
+
+    class FakeBZ:
+        def build_update(self, **kw):
+            return kw
+
+        def update_bugs(self, ids, upd):
+            updates.append((ids, upd))
+
+    assert rd.reviewstatus.close_review_one(pkg, FakeBZ(), "thanks!", dry_run=False) is True
+    assert updates == [
+        (
+            [2401234],
+            {
+                "status": "CLOSED",
+                "resolution": "NEXTRELEASE",
+                "comment": "Built in Rawhide: rust-zmij-1.0.23-1.fc45\n\nthanks!",
+            },
+        )
+    ]
+    saved = json.loads((d / rd.reviewrequest.REQUEST_STATE).read_text())
+    assert saved["closed"] is True and saved["resolution"] == "NEXTRELEASE"
+    assert rd.tui_overview.tui_stage(pkg).name == "adopted"
+    assert any(
+        m == "✓" and "review ticket closed (NEXTRELEASE)" in t
+        for m, t in rd.tui_overview.package_checklist(pkg)
+    )
+
+
+
+
