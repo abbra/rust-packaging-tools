@@ -14,6 +14,7 @@ import sys
 import textwrap
 import threading
 import time
+import tomllib
 
 from rich.text import Text
 from textual import work
@@ -102,6 +103,10 @@ class BoardScreen(Screen):
         Binding("d", "details", "Details"),
         Binding("o", "other", "Other actions"),
         Binding("a", "toggle_all", "Select all"),
+        Binding("c", "clear_selection", "Clear", show=False),
+        Binding("e", "toggle_empty", "Empty stages", show=False),
+        Binding("left", "focus_stages", "Stages", show=False),
+        Binding("right", "focus_pkgs", "Packages", show=False),
         Binding("slash", "filter", "Filter"),
         Binding("escape", "clear_filter", "Clear filter", show=False),
         Binding("n", "new", "Package new"),
@@ -115,6 +120,7 @@ class BoardScreen(Screen):
         super().__init__()
         self.stage = ""  # '' is "All packages"
         self.groups: dict[str, list[packages.LocalPackage]] = {}
+        self.hide_empty = False
 
     def compose(self) -> ComposeResult:
         yield Static("", id="topbar")
@@ -140,32 +146,51 @@ class BoardScreen(Screen):
         self.groups = tui_overview.board(app.root)
         total = sum(len(v) for v in self.groups.values())
         stages = self.query_one("#stages", OptionList)
-        keep = stages.highlighted
+        keep_id = (
+            stages.get_option_at_index(stages.highlighted).id
+            if not first and stages.highlighted is not None and stages.option_count
+            else None
+        )
         stages.clear_options()
         stages.add_option(
             Option(self._stage_prompt("All packages", total), id="all")
         )
+        branch_stages = {"adopted", "dist-git-prepared", "koji", "close-review", "targets"}
+        added_main = False
+        added_sep = False
         for name in tui_overview.BOARD_ORDER:
             n = len(self.groups[name])
+            if self.hide_empty and n == 0:
+                continue
+            if name in branch_stages and added_main and not added_sep:
+                stages.add_option(Option(Text("· · ·", style="dim"), disabled=True))
+                added_sep = True
             stages.add_option(
                 Option(
                     self._stage_prompt(tui_overview.STAGES[name].label, n),
                     id=f"stage:{name}",
                 )
             )
-        stages.add_option(Option(Text("─" * 26, style="dim"), disabled=True))
+            if name not in branch_stages:
+                added_main = True
+        stages.add_option(Option(Text("─" * 24, style="dim"), disabled=True))
         stages.add_option(Option("+ Package something new", id="new"))
         stages.add_option(Option("⚙ Settings", id="settings"))
         stages.add_option(Option("? All commands", id="commands"))
-        if first or keep is None:
+        if first or keep_id is None:
             # open on the first stage with work in it; on nothing, on onboarding
             ids = [f"stage:{n}" for n in tui_overview.BOARD_ORDER if self.groups[n]]
             target = ids[0] if ids else "new"
-            keep = next(
+        else:
+            target = keep_id
+        keep = next(
+            (
                 i
                 for i in range(stages.option_count)
                 if stages.get_option_at_index(i).id == target
-            )
+            ),
+            0,
+        )
         stages.highlighted = keep
         self.update_topbar()
         self.show_stage()
@@ -174,7 +199,7 @@ class BoardScreen(Screen):
 
     @staticmethod
     def _stage_prompt(label: str, n: int) -> Text:
-        t = Text(f"{label:<20}{n:>5}")
+        t = Text(f"{label:<20}{n:>4}")
         if not n:
             t.stylize("dim")
         return t
@@ -187,20 +212,20 @@ class BoardScreen(Screen):
         home = str(Path.home())
         if root.startswith(home + "/"):
             root = "~" + root[len(home) :]
-        if len(root) > 40:
-            root = "…" + root[-39:]
+        if len(root) > 36:
+            root = "…" + root[-35:]
         bar = Text(no_wrap=True, overflow="ellipsis")
         bar.append("rust-deps ", style="bold")
         bar.append(f"{n} packages in {root}")
-        bar.append("   COPR: ", style="dim")
-        bar.append(s.project or "not set")
-        bar.append("   chroots: ", style="dim")
-        bar.append(" ".join(s.chroots) or "not set")
         missing = [t for t, ok in app.tools_ok.items() if not ok]
         if missing:
             bar.append(
                 f"   ⚠ missing: {', '.join(missing)} (? → doctor)", style="yellow"
             )
+        bar.append("   COPR: ", style="dim")
+        bar.append(s.project or "not set")
+        bar.append("   chroots: ", style="dim")
+        bar.append(" ".join(s.chroots) or "not set")
         self.query_one("#topbar", Static).update(bar)
 
     def on_option_list_option_highlighted(
@@ -240,6 +265,8 @@ class BoardScreen(Screen):
 
     def show_stage(self) -> None:
         total = sum(len(v) for v in self.groups.values())
+        shown = self.stage_packages()
+        flt = self.query_one("#filter", Input).value.strip()
         title = self.query_one("#stage-title", Static)
         blurb = self.query_one("#stage-blurb", Static)
         if not total:
@@ -252,12 +279,43 @@ class BoardScreen(Screen):
             )
         elif self.stage:
             st = tui_overview.STAGES[self.stage]
-            title.update(
-                Text(f"{st.label}  ({len(self.groups[self.stage])})", style="bold")
-            )
-            blurb.update(Text(st.blurb))
+            stage_total = len(self.groups[self.stage])
+            if flt:
+                title.update(
+                    Text(
+                        f'{st.label}  ({len(shown)} / {stage_total} matching "{flt}")',
+                        style="bold",
+                    )
+                )
+                all_matches = sum(
+                    1
+                    for v in self.groups.values()
+                    for p in v
+                    if flt.lower() in p.crate.lower()
+                )
+                if not shown and all_matches:
+                    blurb.update(
+                        Text(
+                            f"0 matches in {st.label}; {all_matches} across All packages"
+                            " (press Enter in filter to view all matches)",
+                            style="yellow",
+                        )
+                    )
+                else:
+                    blurb.update(Text(st.blurb))
+            else:
+                title.update(Text(f"{st.label}  ({stage_total})", style="bold"))
+                blurb.update(Text(st.blurb))
         else:
-            title.update(Text(f"All packages  ({total})", style="bold"))
+            if flt:
+                title.update(
+                    Text(
+                        f'All packages  ({len(shown)} / {total} matching "{flt}")',
+                        style="bold",
+                    )
+                )
+            else:
+                title.update(Text(f"All packages  ({total})", style="bold"))
             blurb.update(
                 Text("Every package and the stage it is at: ⏎ shows one in detail.")
             )
@@ -265,9 +323,11 @@ class BoardScreen(Screen):
         picked = set(lst.selected)
         was = lst.highlighted
         lst.clear_options()
-        for p in self.stage_packages():
-            prompt = Text(f"{p.crate:<32}", style="bold")
-            prompt.append(f"{p.version or '-':<14}")
+        name_w = min(32, max((len(p.crate) for p in shown), default=12) + 2)
+        ver_w = min(14, max((len(p.version or "-") for p in shown), default=8) + 2)
+        for p in shown:
+            prompt = Text(f"{p.crate:<{name_w}}", style="bold")
+            prompt.append(f"{(p.version or '-'):<{ver_w}}")
             if not self.stage:
                 prompt.append(tui_overview.tui_stage(p).label, style="cyan")
             elif p.limited:
@@ -357,6 +417,25 @@ class BoardScreen(Screen):
         else:
             lst.select_all()
 
+    def action_clear_selection(self) -> None:
+        lst = self.query_one("#pkgs", PackageList)
+        if lst.selected:
+            lst.deselect_all()
+            self.update_hint()
+
+    def action_toggle_empty(self) -> None:
+        self.hide_empty = not self.hide_empty
+        self.refresh_board()
+        self.notify("Hiding empty stages" if self.hide_empty else "Showing all stages")
+
+    def action_focus_stages(self) -> None:
+        if self.app.focused is not self.query_one("#filter"):
+            self.query_one("#stages").focus()
+
+    def action_focus_pkgs(self) -> None:
+        if self.app.focused is not self.query_one("#filter"):
+            self.query_one("#pkgs").focus()
+
     def action_filter(self) -> None:
         f = self.query_one("#filter", Input)
         f.display = True
@@ -378,6 +457,12 @@ class BoardScreen(Screen):
         if event.input.id == "filter":
             if not event.value:
                 event.input.display = False
+            elif self.stage and not self.stage_packages():
+                # switch to All packages when current stage has 0 matches
+                self.stage = ""
+                stages = self.query_one("#stages", OptionList)
+                stages.highlighted = 0
+                self.show_stage()
             self.query_one("#pkgs").focus()
 
     def action_new(self) -> None:
@@ -423,13 +508,41 @@ class ActionMenu(ModalScreen):
                 f"Actions for {crates_text(self.crates) or 'the root'}",
                 classes="menu-title",
             )
-            opts = []
-            for k in self.keys:
-                a = tui_actions.ACTIONS[k]
-                p = Text(a.verb, style="bold")
-                p.append("\n  " + a.explain, style="dim")
-                opts.append(Option(p, id=k))
-            yield OptionList(*opts)
+            yield Input(placeholder="type to filter actions…", id="menu-filter")
+            yield OptionList(id="menu-list")
+
+    def on_mount(self) -> None:
+        self._fill("")
+        self.query_one("#menu-filter", Input).focus()
+
+    def _fill(self, query: str) -> None:
+        q = query.strip().lower()
+        lst = self.query_one("#menu-list", OptionList)
+        lst.clear_options()
+        for k in self.keys:
+            a = tui_actions.ACTIONS[k]
+            if q and q not in k.lower() and q not in a.verb.lower() and q not in a.explain.lower():
+                continue
+            p = Text(a.verb, style="bold")
+            p.append("\n  " + a.explain, style="dim")
+            lst.add_option(Option(p, id=k))
+        if lst.option_count:
+            lst.highlighted = 0
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "menu-filter":
+            self._fill(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        lst = self.query_one("#menu-list", OptionList)
+        if lst.option_count:
+            idx = lst.highlighted if lst.highlighted is not None else 0
+            self.dismiss(lst.get_option_at_index(idx).id)
+
+    def on_key(self, event) -> None:
+        if event.key == "down" and self.app.focused is self.query_one("#menu-filter"):
+            self.query_one("#menu-list").focus()
+            event.stop()
 
     def on_option_list_option_selected(
         self, event: OptionList.OptionSelected
@@ -450,12 +563,40 @@ class CommandMenu(ModalScreen):
                 "All commands (every option, as on the command line)",
                 classes="menu-title",
             )
-            opts = []
-            for name, (brief, _, _) in commands.items():
-                p = Text(f"{name:<16}", style="bold")
-                p.append(brief, style="dim")
-                opts.append(Option(p, id=name))
-            yield OptionList(*opts)
+            yield Input(placeholder="type to filter commands…", id="menu-filter")
+            yield OptionList(id="menu-list")
+
+    def on_mount(self) -> None:
+        self._fill("")
+        self.query_one("#menu-filter", Input).focus()
+
+    def _fill(self, query: str) -> None:
+        q = query.strip().lower()
+        lst = self.query_one("#menu-list", OptionList)
+        lst.clear_options()
+        for name, (brief, _, _) in commands.items():
+            if q and q not in name.lower() and q not in brief.lower():
+                continue
+            p = Text(f"{name:<16}", style="bold")
+            p.append(brief, style="dim")
+            lst.add_option(Option(p, id=name))
+        if lst.option_count:
+            lst.highlighted = 0
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "menu-filter":
+            self._fill(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        lst = self.query_one("#menu-list", OptionList)
+        if lst.option_count:
+            idx = lst.highlighted if lst.highlighted is not None else 0
+            self.dismiss(lst.get_option_at_index(idx).id)
+
+    def on_key(self, event) -> None:
+        if event.key == "down" and self.app.focused is self.query_one("#menu-filter"):
+            self.query_one("#menu-list").focus()
+            event.stop()
 
     def on_option_list_option_selected(
         self, event: OptionList.OptionSelected
@@ -555,31 +696,80 @@ class PackageScreen(Screen):
                     subprocess.run(cmd)
             except (ValueError, OSError) as exc:
                 self.notify(f"cannot launch editor ({editor}): {exc}", severity="error")
+            else:
+                if what.endswith(".toml"):
+                    try:
+                        tomllib.loads(Path(what).read_text())
+                    except (OSError, tomllib.TOMLDecodeError) as exc:
+                        self.notify(
+                            f"Invalid TOML in {Path(what).name}: {exc}",
+                            severity="error",
+                            timeout=8,
+                        )
             self.fill()
         else:
             self.app.push_screen(LogScreen(Path(what)))
 
 class LogScreen(Screen):
-    BINDINGS = [Binding("escape", "app.pop_screen", "Back")]
+    BINDINGS = [
+        Binding("slash", "search", "Find"),
+        Binding("escape", "back", "Back"),
+    ]
 
     def __init__(self, path: Path) -> None:
         super().__init__()
         self.path = path
+        self._all_lines: list[str] = []
 
     def compose(self) -> ComposeResult:
         yield Static(Text(str(self.path), style="bold"), classes="section")
+        yield Input(placeholder="filter log lines…", id="log-search")
         yield RichLog(id="file-log", markup=False, wrap=True)
         yield Footer()
 
     def on_mount(self) -> None:
+        self.query_one("#log-search").display = False
         log = self.query_one("#file-log", RichLog)
         try:
             text = self.path.read_text(errors="replace")
         except OSError as exc:
             log.write(Text(f"ERROR: cannot read {self.path}: {exc}", style="bold red"))
             return
-        for line in text.splitlines()[-3000:]:
-            log.write(Text(line, style=tui_line_style(line)))
+        self._all_lines = text.splitlines()[-3000:]
+        self._render_lines("")
+
+    def _render_lines(self, query: str) -> None:
+        log = self.query_one("#file-log", RichLog)
+        log.clear()
+        q = query.strip().lower()
+        for line in self._all_lines:
+            if not q or q in line.lower():
+                log.write(Text(line, style=tui_line_style(line)))
+
+    def action_search(self) -> None:
+        s = self.query_one("#log-search", Input)
+        s.display = True
+        s.focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "log-search":
+            self._render_lines(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "log-search":
+            if not event.value:
+                event.input.display = False
+            self.query_one("#file-log").focus()
+
+    def action_back(self) -> None:
+        s = self.query_one("#log-search", Input)
+        if s.display or s.value:
+            s.value = ""
+            s.display = False
+            self._render_lines("")
+            self.query_one("#file-log").focus()
+            return
+        self.app.pop_screen()
 
 # ----------------------------------------------------------- action sheet
 
@@ -614,7 +804,15 @@ class ActionSheet(Screen):
 
     def compose(self) -> ComposeResult:
         a = self.action
-        yield Static(Text(a.verb, style="bold"), id="sheet-title")
+        remote = (
+            a.cmd in ("request-repo", "koji-build", "sidetag", "review-close")
+            or (a.cmd == "review-request" and "file" in a.flags)
+            or (a.cmd == "dist-git" and "push" in a.flags)
+        )
+        title = Text(a.verb, style="bold")
+        if remote:
+            title.append("  [remote]", style="bold yellow")
+        yield Static(title, id="sheet-title")
         yield Static(Text(a.explain), id="sheet-explain")
         yield Static("", id="sheet-warning")
         primary = tui_actions.primary_keys(a, self.fields)
@@ -633,9 +831,25 @@ class ActionSheet(Screen):
                         yield from self.render_control(c, primary=False)
         yield Static("", id="preview")
         with Horizontal(id="sheet-bar"):
-            yield Button("Run", id="run", variant="primary")
+            yield Button("Run (Ctrl+R)", id="run", variant="primary")
+            yield Button("Settings", id="settings")
             yield Button("Back", id="back")
         yield Footer()
+
+    def on_screen_resume(self) -> None:
+        # fill any empty settings-backed inputs if the user just edited Settings
+        for f in self.fields:
+            v = tui_actions.setting_value(self.app.settings, f)
+            if v is None:
+                continue
+            if f.kind == "multi" and f.key in self.multi:
+                rows = self.multi[f.key]
+                if not any(r.value.strip() for r in rows) and v:
+                    rows[0].value = v[0] if isinstance(v, list) else str(v)
+            elif (w := self.widgets.get(f.key)) is not None and isinstance(w, Input):
+                if not w.value.strip():
+                    w.value = " ".join(v) if isinstance(v, list) else str(v)
+        self.update_preview()
 
     def on_mount(self) -> None:
         missing = tui_actions.missing_tools(self.action.cmd, self.app.tools_ok)
@@ -860,6 +1074,8 @@ class ActionSheet(Screen):
         name = event.button.name or ""
         if event.button.id == "run":
             self.action_run()
+        elif event.button.id == "settings":
+            self.app.push_screen(SettingsScreen())
         elif event.button.id == "back":
             self.app.pop_screen()
         elif name.startswith("add:"):
@@ -908,6 +1124,10 @@ class RunScreen(Screen):
     BINDINGS = [
         Binding("escape", "back", "Cancel / back"),
         Binding("l", "toggle_log", "Log / summary"),
+        Binding("r", "rerun", "Re-run"),
+        Binding("e", "edit_rerun", "Edit & re-run"),
+        Binding("y", "copy_cmd", "Copy cmd"),
+        Binding("slash", "search_log", "Find in log"),
     ]
 
     def __init__(
@@ -921,8 +1141,11 @@ class RunScreen(Screen):
         self.running = True
         self.cancelling = False
         self.started_at = time.monotonic()
+        self.last_output_at = self.started_at
         self._timer = None
         self._before_pkgs: set[str] = set()
+        self._table_headers: list[str] = []
+        self._table_rows: list[list[str]] = []
         self.steps: list[tuple] = []
 
     def _title_text(self, status: str = "") -> Text:
@@ -933,15 +1156,15 @@ class RunScreen(Screen):
             title.append(f"  {status}", style="dim yellow")
         return title
 
+    def _command_line(self) -> str:
+        return "rust-deps " + " ".join(
+            shlex.quote(a) for a in [self.action.cmd, *self.argv]
+        )
+
     def compose(self) -> ComposeResult:
         yield Static(self._title_text("… running"), id="run-title")
-        yield Static(
-            Text(
-                "$ rust-deps "
-                + " ".join(shlex.quote(a) for a in [self.action.cmd, *self.argv]),
-                style="dim",
-            )
-        )
+        yield Static(Text("$ " + self._command_line(), style="dim"))
+        yield Input(placeholder="filter log lines…", id="log-search")
         with ContentSwitcher(id="run-view", initial="run-log"):
             yield RichLog(id="run-log", markup=False, wrap=True)
             with VerticalScroll(id="run-summary"):
@@ -955,6 +1178,7 @@ class RunScreen(Screen):
 
     def on_mount(self) -> None:
         self.query_one("#result-table").display = False
+        self.query_one("#log-search").display = False
         if self.action.cmd == "init":
             self._before_pkgs = set(packages.local_packages(self.app.root))
         self._timer = self.set_interval(1.0, self._tick_status)
@@ -963,8 +1187,15 @@ class RunScreen(Screen):
     def _tick_status(self) -> None:
         if not self.running or not self.is_mounted:
             return
-        elapsed = int(time.monotonic() - self.started_at)
-        label = "■ cancelling…" if self.cancelling else f"… running ({elapsed}s)"
+        now = time.monotonic()
+        elapsed = int(now - self.started_at)
+        quiet = int(now - self.last_output_at)
+        if self.cancelling:
+            label = "■ cancelling…"
+        elif quiet >= 5:
+            label = f"… running ({elapsed}s, quiet {quiet}s)"
+        else:
+            label = f"… running ({elapsed}s)"
         self.query_one("#run-title", Static).update(self._title_text(label))
 
     def _terminate_proc(self) -> None:
@@ -1036,6 +1267,7 @@ class RunScreen(Screen):
     def write_line(self, line: str, is_stderr: bool) -> None:
         if not self.is_mounted:
             return
+        self.last_output_at = time.monotonic()
         if not is_stderr:
             self.stdout.append(line)
         self.lines.append(line)
@@ -1111,13 +1343,15 @@ class RunScreen(Screen):
                 verdict.append(
                     f"\n  … {len(problems) - 8} more in the log (l)", style="dim"
                 )
-        verdict.append("\n\nl shows the full log", style="dim")
+        verdict.append("\n\nl log · r re-run · e edit & re-run · y copy cmd", style="dim")
         self.query_one("#verdict", Static).update(verdict)
         table = self.query_one("#result-table", DataTable)
         table.clear(columns=True)
         table.display = parsed is not None
+        self._table_headers, self._table_rows = [], []
         if parsed is not None:
             headers, rows = parsed
+            self._table_headers, self._table_rows = list(headers), list(rows)
             table.add_columns(*headers)
             for row in rows:
                 table.add_row(*row)
@@ -1129,6 +1363,25 @@ class RunScreen(Screen):
         self.query_one("#run-view", ContentSwitcher).current = "run-summary"
         nxt.focus()
 
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        idx = event.cursor_row
+        if idx < 0 or idx >= len(self._table_rows):
+            return
+        row = self._table_rows[idx]
+        pkgs = packages.local_packages(self.app.root)
+        crate_col = next(
+            (i for i, h in enumerate(self._table_headers) if h.lower() in ("crate", "package")),
+            None,
+        )
+        candidates = (
+            [row[crate_col]] if crate_col is not None and crate_col < len(row) else []
+        ) + list(row)
+        for cell in candidates:
+            name = cell.split()[0].removeprefix("rust-") if cell else ""
+            if name in pkgs:
+                self.app.push_screen(PackageScreen(name))
+                return
+
     def on_option_list_option_selected(
         self, event: OptionList.OptionSelected
     ) -> None:
@@ -1138,6 +1391,51 @@ class RunScreen(Screen):
         cmd, crates, flags, values, _ = self.steps[event.option_index]
         self.app.open_step(cmd, crates, flags, values, replace=True)
 
+    def _render_filtered_log(self, query: str) -> None:
+        log = self.query_one("#run-log", RichLog)
+        log.clear()
+        q = query.strip().lower()
+        for line in self.lines:
+            if not q or q in line.lower():
+                log.write(Text(line, style=tui_line_style(line)))
+
+    def action_search_log(self) -> None:
+        if self.running:
+            return
+        self.query_one("#run-view", ContentSwitcher).current = "run-log"
+        s = self.query_one("#log-search", Input)
+        s.display = True
+        s.focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "log-search":
+            self._render_filtered_log(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "log-search":
+            if not event.value:
+                event.input.display = False
+            self.query_one("#run-log").focus()
+
+    def action_rerun(self) -> None:
+        if self.running:
+            return
+        self.app.switch_screen(
+            RunScreen(self.action, list(self.argv), list(self.crates))
+        )
+
+    def action_edit_rerun(self) -> None:
+        if self.running:
+            return
+        self.app.switch_screen(
+            ActionSheet(self.action, list(self.crates), expand=True)
+        )
+
+    def action_copy_cmd(self) -> None:
+        cmd = self._command_line()
+        self.app.copy_to_clipboard(cmd)
+        self.notify("Copied command to clipboard")
+
     def action_back(self) -> None:
         if self.running:
             self.cancelling = True
@@ -1146,13 +1444,27 @@ class RunScreen(Screen):
             )
             self._terminate_proc()
             return
+        s = self.query_one("#log-search", Input)
+        if s.display or s.value:
+            s.value = ""
+            s.display = False
+            self._render_filtered_log("")
+            self.query_one("#run-log").focus()
+            return
         self.app.pop_screen()
 
     def action_toggle_log(self) -> None:
         if self.running:
             return
         view = self.query_one("#run-view", ContentSwitcher)
-        view.current = "run-log" if view.current == "run-summary" else "run-summary"
+        if view.current == "run-summary":
+            view.current = "run-log"
+            self.query_one("#run-log").focus()
+        else:
+            s = self.query_one("#log-search", Input)
+            s.display = False
+            view.current = "run-summary"
+            self.query_one("#next").focus()
 
 # --------------------------------------------------- explain test skips
 
@@ -1162,6 +1474,7 @@ class ExplainScreen(Screen):
 
     BINDINGS = [
         Binding("ctrl+s", "save", "Save"),
+        Binding("ctrl+l", "view_log", "View trial log"),
         Binding("escape", "app.pop_screen", "Back"),
     ]
 
@@ -1218,6 +1531,7 @@ class ExplainScreen(Screen):
                 self.inputs[crate] = rows
         with Horizontal(id="sheet-bar"):
             yield Button("Save and regenerate", id="save", variant="primary")
+            yield Button("View trial log (Ctrl+L)", id="view-log")
             yield Button("Back", id="back")
         yield Footer()
 
@@ -1234,8 +1548,28 @@ class ExplainScreen(Screen):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "save":
             self.action_save()
+        elif event.button.id == "view-log":
+            self.action_view_log()
         else:
             self.app.pop_screen()
+
+    def action_view_log(self) -> None:
+        focused = self.app.focused
+        crate = next(
+            (c for c, rows in self.inputs.items() if focused in rows),
+            next(iter(self.inputs), None),
+        )
+        if crate:
+            log = config.CACHE_DIR / "trial" / f"{crate}.log"
+            if log.exists():
+                self.app.push_screen(LogScreen(log))
+                return
+        for c in self.inputs:
+            log = config.CACHE_DIR / "trial" / f"{c}.log"
+            if log.exists():
+                self.app.push_screen(LogScreen(log))
+                return
+        self.notify("No trial log found in cache for these packages", severity="warning")
 
     def action_save(self) -> None:
         pkgs = packages.local_packages(self.app.root)
@@ -1268,6 +1602,7 @@ class ExplainScreen(Screen):
 class SettingsScreen(Screen):
     BINDINGS = [
         Binding("ctrl+s", "save", "Save"),
+        Binding("ctrl+g", "detect", "Detect"),
         Binding("escape", "app.pop_screen", "Back"),
     ]
 
@@ -1303,6 +1638,7 @@ class SettingsScreen(Screen):
                 )
         with Horizontal(id="sheet-bar"):
             yield Button("Save", id="save", variant="primary")
+            yield Button("Detect from env (Ctrl+G)", id="detect")
             yield Button("Back", id="back")
         yield Footer()
 
@@ -1312,11 +1648,43 @@ class SettingsScreen(Screen):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "save":
             self.action_save()
+        elif event.button.id == "detect":
+            self.action_detect()
         else:
             self.app.pop_screen()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self.action_save()
+
+    @staticmethod
+    def _detect_env() -> dict[str, str]:
+        found: dict[str, str] = {}
+        if fas := os.environ.get("RUST_DEPS_FAS", "").strip():
+            found["fas"] = fas
+        if dg := os.environ.get("RUST_DEPS_DIST_GIT", "").strip():
+            found["dist_git_dir"] = dg
+        copr_cfg = Path.home() / ".config" / "copr"
+        if copr_cfg.is_file():
+            try:
+                m = re.search(r"(?m)^username\s*=\s*(\S+)", copr_cfg.read_text())
+                if m and "fas" not in found:
+                    found["fas"] = m.group(1)
+            except OSError:
+                pass
+        return found
+
+    def action_detect(self) -> None:
+        found = self._detect_env()
+        filled = []
+        for key, val in found.items():
+            inp = self.query_one(f"#set-{key}", Input)
+            if not inp.value.strip():
+                inp.value = val
+                filled.append(key)
+        if filled:
+            self.notify(f"Detected: {', '.join(filled)}")
+        else:
+            self.notify("No new values detected from environment", severity="warning")
 
     def action_save(self) -> None:
         s = self.app.settings
@@ -1448,6 +1816,7 @@ class RustDepsTUI(App):
         .multi-row Input { width: 1fr; }
         .multi-remove { width: 3; min-width: 3; }
         #run-title { padding: 1 1 0 1; height: auto; }
+        #log-search { height: 3; margin: 0 1; }
         #run-view { height: 1fr; }
         #run-summary { padding: 0 1; }
         #verdict { height: auto; margin-top: 1; }
@@ -1455,6 +1824,7 @@ class RustDepsTUI(App):
         #next { height: 1fr; }
         .menu { width: 90%; max-width: 90; height: auto; max-height: 80%; border: thick $accent; background: $surface; padding: 0 1; }
         .menu-title { margin-bottom: 1; }
+        #menu-filter { height: 3; margin-bottom: 1; }
         /* an unchecked box shows no mark: a dim X read as checked */
         ToggleButton > .toggle--button { color: $panel; background: $panel; }
         ToggleButton.-on > .toggle--button { color: $success; }
