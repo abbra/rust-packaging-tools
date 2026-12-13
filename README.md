@@ -55,7 +55,8 @@ Either way you use this tool, the underlying system packages are the same:
 
 ```
 sudo dnf install python3 rust2rpm cargo git rpm-build rpmdevtools rpmlint dnf5 patch util-linux iproute
-# optional: mock, fedora-review (plus 'sudo usermod -aG mock $USER'), copr-cli, python3-textual (for 'tui')
+# optional: mock, fedora-review (plus 'sudo usermod -aG mock $USER'), copr-cli, fedpkg, koji,
+#           tmt+provision-container (for 'tmt'), python3-textual (for 'tui')
 ```
 
 Using [toolbx](https://containertoolbx.org/install/) is recommended, as it
@@ -68,18 +69,22 @@ namespaces (with a working loopback interface) that offline trials need:
 
 ```
 $ rust-deps --root ~/src/packages doctor
-   ok      rust2rpm   /usr/sbin/rust2rpm
-   ok      cargo      /usr/sbin/cargo
-   ok      rpmbuild   /usr/sbin/rpmbuild
-   ok      spectool   /usr/sbin/spectool
-   ok      rpmlint    /usr/sbin/rpmlint
-   ok      dnf        /usr/sbin/dnf
-   ok      patch      /usr/sbin/patch
-   ok      unshare    /usr/sbin/unshare
-   ok      ip         /usr/sbin/ip
-   ok      mock       /usr/sbin/mock
-   ok      copr-cli   /usr/sbin/copr-cli
-   ok      fedora-review /usr/sbin/fedora-review
+   ok      rust2rpm       /usr/bin/rust2rpm
+   ok      cargo          /usr/bin/cargo
+   ok      git            /usr/bin/git
+   ok      rpmbuild       /usr/bin/rpmbuild
+   ok      spectool       /usr/bin/spectool
+   ok      rpmlint        /usr/bin/rpmlint
+   ok      dnf            /usr/bin/dnf
+   ok      patch          /usr/bin/patch
+   ok      unshare        /usr/bin/unshare
+   ok      ip             /usr/bin/ip
+   ok      mock           /usr/bin/mock
+   ok      copr-cli       /usr/bin/copr-cli
+   ok      fedpkg         /usr/bin/fedpkg
+   ok      fedora-review  /usr/bin/fedora-review
+   ok      koji           /usr/bin/koji
+   ok      tmt            /usr/bin/tmt
    ok      mock group
    root    /home/username/src/packages (19 packages)
 ```
@@ -217,8 +222,11 @@ rust-deps request-repo --all                     # after approval: ask for the d
 Beyond the pipeline above: `status --project username/repo` compares local
 packages against crates.io and each Fedora/EPEL release; `update CRATE
 --version V` moves a package to a new upstream release, in build order;
+`adopt CRATE` pulls existing Fedora dist-git packaging into the local tree;
 `dist-git --dir ~/src/fedora zmij` puts the local packaging in Fedora's repository: an
 update commit for a package already in Fedora, or the import into one your request created;
+`sidetag --all --wait` builds a dependent chain stage-by-stage in a Koji side-tag;
+`packit --all --fas username` generates `.packit.yaml` sidetag-group configs for multi-package releases;
 `tmt --all --project username/repo -r fedora-45-x86_64` runs the generated Fedora CI tests (add
 `--host` from inside a toolbox container); `review-status --user username`
 lists all your review tickets, tracked in `~/.cache`. Run `rust-deps COMMAND
