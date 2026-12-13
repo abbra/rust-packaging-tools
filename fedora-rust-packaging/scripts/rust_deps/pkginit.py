@@ -195,8 +195,10 @@ def license_sources(
     repos = []
     for key in ("repository", "homepage"):
         r = (meta.get(key) or "").rstrip("/").removesuffix(".git")
-        if re.match(r"https?://[^/]+/[^/]+/[^/]+$", r) and r not in repos:
-            repos.append(r)
+        if m := re.match(r"(https?://[^/]+/[^/]+/[^/]+)(?:/(?:tree|blob)/.*)?$", r):
+            repo_url = m.group(1)
+            if repo_url not in repos:
+                repos.append(repo_url)
     if not sha or not repos:
         return (
             [],
@@ -251,8 +253,8 @@ def url_exists(url: str) -> bool:
         req = urllib.request.Request(
             url, method="HEAD", headers={"User-Agent": config.USER_AGENT}
         )
-        urllib.request.urlopen(req, timeout=30)
-        return True
+        with urllib.request.urlopen(req, timeout=30):
+            return True
     except (urllib.error.URLError, TimeoutError, ValueError):
         return False
 
@@ -431,7 +433,10 @@ def check_git_identity() -> None:
 
 def init_git(pkg_dir: Path, version: str, created: set[str]) -> None:
     """git init a freshly created package directory and commit its initial state."""
-    if distgit.git(pkg_dir, "rev-parse", "-q", "--verify", "HEAD", check=False).returncode == 0:
+    if (
+        (pkg_dir / ".git").exists()
+        and distgit.git(pkg_dir, "rev-parse", "-q", "--verify", "HEAD", check=False).returncode == 0
+    ):
         return  # already has an initial commit
     gitignore = pkg_dir / ".gitignore"
     if gitignore.is_symlink():
@@ -514,13 +519,17 @@ def cmd_init(args) -> None:
             created.append(pkg)
         else:
             failed.append(name)
+    trial_failed = []
     if created and not args.no_trial:
         for pkg in created:
-            pkg = packages.local_packages(root)[pkg.crate]
-            trial.trial(pkg, discover=True, apply=args.apply_tests)
+            reloaded = packages.reload_package(pkg.dir) or pkg
+            if not trial.trial(reloaded, discover=True, apply=args.apply_tests):
+                trial_failed.append(reloaded.crate)
     if failed:
-        util.warn(
+        util.die(
             "no spec was generated (and no trial run) for: "
             + ", ".join(failed)
             + "; resolve their ACTION NEEDED lines, then 'regen' and 'trial --discover'"
         )
+    if trial_failed:
+        util.die(f"trial failed for: {', '.join(trial_failed)}")

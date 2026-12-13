@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tarfile
@@ -35,7 +36,7 @@ def regen(
     """
     compat = pkg.compat if compat is None else compat
     declared = edits.load_edits(pkg.edits_file)
-    cfg = tomllib.loads(pkg.config_file.read_text())
+    cfg = util.load_toml(pkg.config_file)
     copr._BUILD_INFO.pop(
         (str(pkg.dir), pkg.version), None
     )  # the spec and Cargo.toml change here
@@ -53,8 +54,11 @@ def regen(
     env = dict(os.environ)
     env.pop("VISUAL", None)  # rust2rpm prefers $VISUAL over $EDITOR
     manual = pkg.dir / f"{pkg.crate}-fix-metadata.diff"
+    saved_manual: bytes | None = None
     if declared:
-        manual.unlink(missing_ok=True)
+        if manual.exists():
+            saved_manual = manual.read_bytes()
+            manual.unlink()
         env["EDITOR"] = str(config.SELF)
         env[config.EDITOR_ENV] = str(pkg.edits_file)
         mode = ["-p"]
@@ -80,11 +84,13 @@ def regen(
         *(["--compat"] if compat else []),
         *target,
     ]
-    util.info(f"   rust2rpm {' '.join(cmd[1:])}")
+    util.info(f"   {shlex.join(cmd)}")
     res = util.run(cmd, cwd=pkg.dir, env=env, capture_output=True)
     out = res.stdout + res.stderr
     ok = res.returncode == 0
     if not ok:
+        if saved_manual is not None and not manual.exists():
+            manual.write_bytes(saved_manual)
         print(out, file=sys.stderr)
         if "No license files were detected" in out:
             util.action(
@@ -127,7 +133,7 @@ def regen(
             shutil.rmtree(built)
             if (built.parent / "repodata").exists() and shutil.which("createrepo_c"):
                 util.run(["createrepo_c", "-q", "--update", str(built.parent)])
-    new = packages.local_packages(pkg.dir.parent).get(pkg.crate)
+    new = packages.reload_package(pkg.dir)
     if new and new.version and LICENSE_FIXME_RE.search(new.spec.read_text()):
         if lic := binary_license(new):
             util.info(f"   License of the executables: {lic}")
@@ -140,8 +146,8 @@ def regen(
             )
         else:
             util.action(
-                f"{pkg.crate}: cannot compute the License of the executables (cargo fetch or cargo2rpm "
-                "license-summary failed); see %cargo_license_summary in a mock build log"
+                f"{pkg.crate}: cannot compute the License of the executables (cargo tree failed or a "
+                "dependency lacks an SPDX license field); see %cargo_license_summary in a mock build log"
             )
     if (
         new
@@ -159,32 +165,32 @@ def regen(
         )
     if new and new.version:
         for old in pkg.dir.glob(f"{pkg.crate}-*.crate"):
-            if old.name != f"{pkg.crate}-{new.version}.crate":
+            if old.name != f"{pkg.crate}-{new.crate_version}.crate":
                 old.unlink()
-        if new.crate_file.exists():
+        if new.crate_file and new.crate_file.exists():
             pkginit.write_sources_file(pkg.dir, new.crate_file)
-        requires = cfg.get("requires", {})
-        if new.crate_file.exists() and not (
-            requires.get("build") or requires.get("lib")
-        ):
-            if hint := pkginit.sys_hint(
-                tomllib.loads(archives.read_crate_member(new.crate_file, "Cargo.toml"))
-            ):
-                util.action(f"{pkg.crate}: {hint}")
-        if shebangs := foreign_shebangs(new.crate_file, cfg):
-            listing = ", ".join(f"{f} (#!{i})" for f, i in shebangs)
-            util.action(
-                f"{pkg.crate}: executable files with an interpreter outside /usr/bin: {listing}; rpm makes "
-                "-devel require that interpreter, which no package provides. Remove them or drop their "
-                'executable bit in rust2rpm.toml [scripts.prep] (e.g. post = ["rm -r wasm/"]), with a '
-                "comment saying why"
-            )
-        if compiled := compiled_doc_files(new.crate_file, new.spec):
-            util.action(
-                f"{pkg.crate}: {', '.join(compiled)} marked %doc but compiled into the crate (include_str!); "
-                "the package must work without its documentation, so add to [package] in rust2rpm.toml: "
-                f"doc-files.exclude = {json.dumps(compiled)}, with a comment saying why"
-            )
+            requires = cfg.get("requires", {})
+            if not (requires.get("build") or requires.get("lib")):
+                if hint := pkginit.sys_hint(
+                    tomllib.loads(
+                        archives.read_crate_member(new.crate_file, "Cargo.toml") or ""
+                    )
+                ):
+                    util.action(f"{pkg.crate}: {hint}")
+            if shebangs := foreign_shebangs(new.crate_file, cfg):
+                listing = ", ".join(f"{f} (#!{i})" for f, i in shebangs)
+                util.action(
+                    f"{pkg.crate}: executable files with an interpreter outside /usr/bin: {listing}; rpm makes "
+                    "-devel require that interpreter, which no package provides. Remove them or drop their "
+                    'executable bit in rust2rpm.toml [scripts.prep] (e.g. post = ["rm -r wasm/"]), with a '
+                    "comment saying why"
+                )
+            if compiled := compiled_doc_files(new.crate_file, new.spec):
+                util.action(
+                    f"{pkg.crate}: {', '.join(compiled)} marked %doc but compiled into the crate (include_str!); "
+                    "the package must work without its documentation, so add to [package] in rust2rpm.toml: "
+                    f"doc-files.exclude = {json.dumps(compiled)}, with a comment saying why"
+                )
         tmt.write_tmt(new)
     return True
 
@@ -243,6 +249,8 @@ def binary_license(pkg: packages.LocalPackage) -> str | None:
         return None
     licenses = set()
     for ln in res.stdout.splitlines():
+        if not ln.startswith("# "):
+            continue
         lic = ln.removeprefix("# ").removesuffix(" (*)").strip().replace("/", " OR ")
         if not lic:
             return None  # a crate with only a license-file: needs a look
@@ -251,6 +259,8 @@ def binary_license(pkg: packages.LocalPackage) -> str | None:
         ):  # MIT OR Apache-2.0 == Apache-2.0 OR MIT
             lic = " OR ".join(sorted(lic.split(" OR ")))
         licenses.add(lic)
+    if not licenses:
+        return None
     parts = sorted(licenses, key=lambda x: (" " in x, x))
     return " AND ".join(f"({p})" if len(parts) > 1 and " " in p else p for p in parts)
 
@@ -258,11 +268,23 @@ def binary_license(pkg: packages.LocalPackage) -> str | None:
 def compiled_doc_files(crate_file: Path, spec: Path) -> list[str]:
     """%doc files of the spec that the crate's sources include with include_str!/include_bytes!."""
     docs = re.findall(r"^%doc %\{crate_instdir\}/(\S+)$", spec.read_text(), re.M)
-    sources = "\n".join(
-        archives.read_crate_member(crate_file, m) or ""
-        for m in archives.crate_members(crate_file)
-        if m.endswith(".rs") and not m.startswith(("tests/", "benches/", "examples/"))
-    )
+    if not docs:
+        return []
+    chunks = []
+    with tarfile.open(crate_file) as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            rel = member.name.removeprefix("./")
+            if "/" not in rel:
+                continue
+            path = rel.split("/", 1)[1]
+            if path.endswith(".rs") and not path.startswith(
+                ("tests/", "benches/", "examples/")
+            ):
+                if f := tf.extractfile(member):
+                    chunks.append(f.read().decode("utf-8", errors="replace"))
+    sources = "\n".join(chunks)
     return [
         d
         for d in docs
