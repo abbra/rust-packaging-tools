@@ -8,8 +8,6 @@ import os
 import signal
 import sys
 import urllib.error
-import urllib.parse
-import urllib.request
 import xmlrpc.client
 
 from . import build
@@ -549,7 +547,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser(
         "review-plan",
         help="what to submit for review, in which order, and which drafts are "
-        "ready (read-only)",
+        "ready (no remote changes)",
     )
     with_sel(sp)
     sp.add_argument(
@@ -567,7 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser(
         "review-status",
-        help="show the state of the Bugzilla review tickets (read-only)",
+        help="show the state of the Bugzilla review tickets (no remote changes)",
     )
     with_sel(sp)
     sp.add_argument(
@@ -644,8 +642,11 @@ def main() -> None:
     p = build_parser()
     args = p.parse_args()
     args.root = args.root.resolve()
-    if args.cmd not in ("doctor", "init") and not args.root.is_dir():
-        # 'init' creates the tree; 'doctor' reports on it
+    needs_root = args.cmd not in ("doctor", "init", "resolve", "workspace") and not (
+        args.cmd == "review-status" and args.user
+    )
+    if needs_root and not args.root.is_dir():
+        # 'init' creates the tree; 'doctor', 'resolve', 'workspace' and 'review-status --user' do not need one
         util.die(
             f"{args.root} is not a directory (wrong --root or ${config.ROOT_ENV}? 'rust-deps doctor' checks the setup)"
         )
@@ -656,4 +657,5 @@ def main() -> None:
     except xmlrpc.client.Error as exc:
         util.die(f"Koji/XML-RPC request failed: {exc}")
     except KeyboardInterrupt:
-        util.die("interrupted")
+        print("ERROR: interrupted", file=sys.stderr, flush=True)
+        sys.exit(130)
