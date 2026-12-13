@@ -9,6 +9,7 @@ import json
 import re
 import tomllib
 
+from . import distgit
 from . import packages
 from . import pkginit
 from . import reviewrequest
@@ -87,6 +88,36 @@ class TuiStage:
     blurb: str
 
 
+def dist_git_update_state(pkg: packages.LocalPackage) -> dict | None:
+    """The current version's dist-git-update.json state, or None."""
+    f = pkg.dir / distgit.UPDATE_STATE
+    if not pkg.version or not f.exists():
+        return None
+    try:
+        st = json.loads(f.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    return st if st.get("version") == pkg.version else None
+
+
+def has_prepared_dist_git(pkg: packages.LocalPackage) -> bool:
+    st = dist_git_update_state(pkg)
+    return st is not None and not st.get("pushed")
+
+
+def has_pushed_unbuilt(pkg: packages.LocalPackage) -> bool:
+    st = dist_git_update_state(pkg)
+    return st is not None and bool(st.get("pushed")) and not st.get("built")
+
+
+def has_open_review_after_build(pkg: packages.LocalPackage) -> bool:
+    st = dist_git_update_state(pkg)
+    if not (st and st.get("built")):
+        return False
+    req = reviewrequest.request_state(pkg)
+    return bool(req.get("bug")) and not req.get("closed")
+
+
 # The Quick start pipeline as data.  First matching stage wins, so a package is
 # placed where the work that comes next for it is; the build line (spec,
 # tests, SRPM) is shared, and after it the tree branches: adopted packages go
@@ -120,6 +151,27 @@ TUI_STAGES = [
         "srpm",
         "Build SRPM",
         "No source RPM of the current version: build it, check %prep and rpmlint.",
+    ),
+    TuiStage(
+        "dist-git-prepared",
+        has_prepared_dist_git,
+        "dist-git-push",
+        "Push to dist-git",
+        "The dist-git commit is prepared locally: upload sources and push it.",
+    ),
+    TuiStage(
+        "koji",
+        has_pushed_unbuilt,
+        "koji-build",
+        "Build in Koji",
+        "Pushed to dist-git: build in Koji via 'fedpkg build' (or 'sidetag' for a multi-package chain).",
+    ),
+    TuiStage(
+        "close-review",
+        has_open_review_after_build,
+        "review-close",
+        "Close review ticket",
+        "Built in Koji: close the Bugzilla review ticket as NEXTRELEASE.",
     ),
     TuiStage(
         "adopted",
@@ -176,6 +228,9 @@ BOARD_ORDER = [
     "filed",
     "requested",
     "adopted",
+    "dist-git-prepared",
+    "koji",
+    "close-review",
     "targets",
 ]
 STAGES = {s.name: s for s in TUI_STAGES}
@@ -214,10 +269,32 @@ def package_checklist(pkg: packages.LocalPackage) -> list[tuple[str, str]]:
         (has_tests(pkg) and not todo, "tests-todo", "test skips explained"),
         (has_srpm(pkg), "srpm?", f"SRPM {pkg.version or ''}".strip()),
     ]
-    if pkg.dist_git is not None:
-        items.append((False, "adopted", "dist-git update"))
-    elif (pkg.dir / reviewrequest.REPO_REQUEST).exists():
-        items.append((False, "requested", "dist-git import"))
+    upd = dist_git_update_state(pkg)
+    if pkg.dist_git is not None or (pkg.dir / reviewrequest.REPO_REQUEST).exists() or upd:
+        label = (
+            "dist-git import"
+            if (pkg.dir / reviewrequest.REPO_REQUEST).exists() and pkg.dist_git is None
+            else "dist-git update"
+        )
+        prep_stage = "requested" if pkg.dist_git is None else "adopted"
+        items.append((upd is not None, prep_stage, f"{label} prepared"))
+        items.append(
+            (bool(upd and upd.get("pushed")), "dist-git-prepared", "pushed to dist-git")
+        )
+        built_label = (
+            f"built in Koji ({upd.get('sidetag') or upd.get('koji_target')})"
+            if upd and upd.get("built")
+            else "built in Koji"
+        )
+        items.append((bool(upd and upd.get("built")), "koji", built_label))
+        req = reviewrequest.request_state(pkg)
+        if req.get("bug"):
+            closed_label = (
+                f"review ticket closed ({req.get('resolution') or 'NEXTRELEASE'})"
+                if req.get("closed")
+                else "review ticket closed"
+            )
+            items.append((bool(req.get("closed")), "close-review", closed_label))
     elif pkg.targets is not None:
         items.append((False, "targets", "COPR build"))
     else:

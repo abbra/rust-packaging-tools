@@ -53,9 +53,11 @@ TUI_PLAYBOOKS = {
     "review-request": TuiPlaybook(result="review-request"),
     "review-plan": TuiPlaybook(result="review-plan"),
     "review-status": TuiPlaybook(),
+    "review-close": TuiPlaybook(),
     "request-repo": TuiPlaybook(requires=("fedpkg",)),
     "adopt": TuiPlaybook(),
     "dist-git": TuiPlaybook(requires=("fedpkg",)),
+    "koji-build": TuiPlaybook(requires=("fedpkg",)),
     "sidetag": TuiPlaybook(requires=("koji",)),
     "packit": TuiPlaybook(),
 }
