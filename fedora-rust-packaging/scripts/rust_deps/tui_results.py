@@ -277,7 +277,7 @@ def parse_json_table(data: object) -> tuple[list[str], list[list[str]]] | None:
     if isinstance(data, dict):
         return ["key", "value"], [[k, cell(v)] for k, v in data.items()]
     if isinstance(data, list):
-        return ["value"], [[cell(v) for v in data]]
+        return ["value"], [[cell(v)] for v in data]
     return None
 
 

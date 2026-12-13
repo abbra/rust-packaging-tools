@@ -40,6 +40,7 @@ FIELD_LABELS = {
     "all": "All packages under the root",
     "project": "COPR project",
     "chroot": "Chroot",
+    "target": "Target chroot",
     "fas": "FAS account",
     "dir": "Directory for dist-git checkouts",
     "projects": "Project directory or Cargo.toml",
@@ -241,6 +242,22 @@ _ACTIONS = [
         labels={"crates": "Crates (name or name@requirement)"},
     ),
     TuiAction(
+        "sidetag",
+        "Build chain in a Koji side-tag",
+        "sidetag",
+        "Build prepared dist-git updates stage by stage in one Koji side-tag.",
+        preset=("wait",),
+        inputs=("target", "wait", "dry_run"),
+        labels={"target": "Koji build target"},
+    ),
+    TuiAction(
+        "packit",
+        "Generate .packit.yaml for a chain",
+        "packit",
+        "Write .packit.yaml sidetag-group configs to release a dependent chain together.",
+        inputs=("fas", "dry_run"),
+    ),
+    TuiAction(
         "doctor",
         "Check setup",
         "doctor",
@@ -270,8 +287,26 @@ STAGE_ACTIONS = {
     ],
     "draft": ["file-request", "review-request", "review-plan", "copr-status"],
     "filed": ["review-status", "request-repo", "copr", "copr-status", "update"],
-    "requested": ["dist-git", "request-repo", "review-status", "copr", "copr-status", "update"],
-    "adopted": ["dist-git", "adopt", "copr", "copr-status", "status", "update"],
+    "requested": [
+        "dist-git",
+        "sidetag",
+        "packit",
+        "request-repo",
+        "review-status",
+        "copr",
+        "copr-status",
+        "update",
+    ],
+    "adopted": [
+        "dist-git",
+        "sidetag",
+        "packit",
+        "adopt",
+        "copr",
+        "copr-status",
+        "status",
+        "update",
+    ],
     "targets": ["copr", "copr-status", "check-targets", "tmt", "status", "update"],
 }
 
@@ -402,7 +437,10 @@ def initial_values(
             out[f.key] = f.default
     for k, v in (values or {}).items():
         f = next((fl for fl in fields if fl.key == k), None)
-        out[k] = v.split() if f is not None and f.kind == "multi" else v
+        if f is not None and f.kind == "multi":
+            out[k] = list(v) if isinstance(v, list) else ([v] if k == "projects" else v.split())
+        else:
+            out[k] = v
     return out
 
 
@@ -430,7 +468,8 @@ def follow_ups(root: Path, crates: list[str], after: str = "") -> list[tuple]:
     again would not move the packages on."""
     pkgs = packages.local_packages(root)
     at: dict[str, list[str]] = {}
-    for c in crates:
+    for raw in crates:
+        c = raw.split("@", 1)[0]
         if c in pkgs:
             at.setdefault(tui_overview.tui_stage(pkgs[c]).name, []).append(c)
     return [
@@ -475,4 +514,4 @@ def action_needed(lines: list[str]) -> list[str]:
 def is_project_path(text: str) -> bool:
     """Whether onboarding input names a project on disk rather than crates."""
     t = text.strip()
-    return bool(t) and " " not in t and Path(tui_form.expand_user_path(t)).exists()
+    return bool(t) and Path(tui_form.expand_user_path(t)).exists()

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable
 import json
 import re
+import tomllib
 
 from . import packages
 from . import pkginit
@@ -29,13 +30,19 @@ def has_tests(pkg: packages.LocalPackage) -> bool:
     )
 
 
-_TESTS_SECTION_RE = re.compile(r"(?ms)^\[tests\]\n.*?(?=^\[|\Z)")
-_COMMENTS_ARRAY_RE = re.compile(r"(?ms)^comments = (?:\[\]|\[.*?^\])")
+_TESTS_SECTION_RE = re.compile(r"(?ms)^\[tests\][^\n]*\n.*?(?=^\[|\Z)")
+_COMMENTS_ARRAY_RE = re.compile(r"(?ms)^comments = (?:\[[^\n]*\]|\[.*?^\])")
 _TOML_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
 
 
 def tests_table_comments(text: str) -> list[str]:
     """The comments entries of a rust2rpm.toml [tests] table, TOML-decoded."""
+    try:
+        comments = tomllib.loads(text).get("tests", {}).get("comments")
+        if isinstance(comments, list):
+            return [str(c) for c in comments]
+    except tomllib.TOMLDecodeError:
+        pass
     m = _TESTS_SECTION_RE.search(text)
     if not m or not (am := _COMMENTS_ARRAY_RE.search(m.group(0))):
         return []
