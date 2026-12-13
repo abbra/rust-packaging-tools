@@ -248,6 +248,136 @@ def update_bugs(pkgs: list[packages.LocalPackage]) -> list[int]:
     return sorted(named | set(tracker_bugs(pkgs)))
 
 
+def _record_built(
+    pkg: packages.LocalPackage, *, target: str, task: int | None = None, sidetag_name: str | None = None
+) -> None:
+    """Record a completed Koji build in dist-git-update.json so the board advances."""
+    f = pkg.dir / distgit.UPDATE_STATE
+    if not f.exists():
+        return
+    try:
+        state = json.loads(f.read_text())
+    except (OSError, json.JSONDecodeError):
+        return
+    if state.get("version") != pkg.version:
+        return
+    state["built"] = True
+    state["koji_target"] = target
+    if task is not None:
+        state["koji_task"] = task
+    if sidetag_name is not None:
+        state["sidetag"] = sidetag_name
+    f.write_text(json.dumps(state, indent=2) + "\n")
+
+
+def fedpkg_checkout(pkg: packages.LocalPackage) -> tuple[Path, str] | None:
+    """Verify the package's dist-git checkout has the pushed commit on origin/<target>."""
+    state = update_state(pkg)
+    if not state:
+        return None
+    checkout = Path(state["checkout"])
+    if not checkout.is_dir():
+        util.action(f"{pkg.crate}: checkout {checkout} is gone; 'dist-git {pkg.crate}' again")
+        return None
+    branch = state.get("target", "rawhide")
+    if why := dist_git_differs(checkout, branch, pkg):
+        push = f"git -C {checkout} push origin {state['branch']}:refs/heads/{branch}"
+        util.action(
+            f"{pkg.crate}: dist-git {branch} does not have this packaging ({why}); "
+            f"merge the pull request of {state['branch']} or push it: {push}"
+        )
+        return None
+    return checkout, branch
+
+
+def fedpkg_submit_stage(
+    stage: list[packages.LocalPackage],
+    checkouts: dict[str, tuple[Path, str]],
+    target: str | None,
+    scratch: bool,
+    dry_run: bool,
+) -> list[tuple[packages.LocalPackage, int]]:
+    """Submit one stage via 'fedpkg build --nowait' in each dist-git checkout."""
+    submitted: list[tuple[packages.LocalPackage, int]] = []
+    for pkg in stage:
+        checkout, branch = checkouts[pkg.crate]
+        cmd = ["fedpkg", "build", "--nowait"]
+        if target:
+            cmd += ["--target", target]
+        if scratch:
+            cmd.append("--scratch")
+        util.info(f"$ (cd {checkout} && {' '.join(cmd)})")
+        if dry_run:
+            continue
+        if distgit.git(checkout, "diff", "--quiet", check=False).returncode:
+            util.die(f"{pkg.rpm_name}: {checkout} has uncommitted changes; clean it before building")
+        cur = distgit.git(checkout, "rev-parse", "HEAD", check=False).stdout.strip()
+        want = distgit.git(checkout, "rev-parse", f"origin/{branch}", check=False).stdout.strip()
+        if want and cur != want:
+            distgit.git(checkout, "checkout", "-q", "-B", branch, f"origin/{branch}")
+        res = util.run(cmd, cwd=checkout, capture_output=True)
+        if res.returncode:
+            util.die(f"{pkg.rpm_name}: {res.stdout}{res.stderr}")
+        task = koji_task_id(res.stdout)
+        util.info(f"   {pkg.rpm_name}: task {task_link(task)}")
+        submitted.append((pkg, task))
+    return submitted
+
+
+def cmd_koji_build(args) -> None:
+    """Build pushed dist-git packages in Koji via 'fedpkg build', stage by stage."""
+    if not shutil.which("fedpkg"):
+        util.die("fedpkg is needed to build from dist-git: dnf install fedpkg")
+    if args.wait and not shutil.which("koji"):
+        util.die("koji is needed to watch tasks and wait for buildroots: dnf install koji")
+    stages = build.build_stages(packages.select(args.root, args.crates, args.all), args.root)
+    if len(stages) > 1 and not args.wait and not args.dry_run:
+        util.die(
+            f"this chain has {len(stages)} dependency stages: pass --wait so each stage enters "
+            "the buildroot before the next stage builds"
+        )
+    checkouts: dict[str, tuple[Path, str]] = {}
+    for s in stages:
+        for p in s:
+            if info := fedpkg_checkout(p):
+                checkouts[p.crate] = info
+    if missing := [p.crate for s in stages for p in s if p.crate not in checkouts]:
+        util.die(f"no buildable dist-git checkout for: {', '.join(missing)}")
+    if not stages:
+        util.die("no package here has a pushed dist-git update; run 'dist-git --push' first")
+    for i, stage in enumerate(stages, 1):
+        util.info(f"=== stage {i}: {' '.join(p.crate for p in stage)}")
+        submitted = fedpkg_submit_stage(
+            stage, checkouts, args.target, args.scratch, args.dry_run
+        )
+        if args.dry_run or not args.wait:
+            continue
+        tasks = [t for _, t in submitted]
+        if tasks and util.run([*KCLI, "watch-task", *(str(t) for t in tasks)]).returncode:
+            util.die(
+                f"stage {i} failed ({', '.join(task_link(t) for t in tasks)}); fix and resubmit this stage"
+            )
+        if not args.scratch:
+            for pkg, task in submitted:
+                _, branch = checkouts[pkg.crate]
+                _record_built(pkg, target=args.target or branch, task=task)
+        if i == len(stages) or args.scratch:
+            continue
+        for pkg, _ in submitted:
+            _, branch = checkouts[pkg.crate]
+            wait_target = args.target or (branch if branch == "rawhide" else f"{branch}-candidate")
+            nvr = f"{pkg.rpm_name}-{reviewrequest.spec_query(pkg.spec, '%{version}-%{release}')}"
+            wait = [*KCLI, "wait-repo", "--target", wait_target, "--build", nvr]
+            util.info("$ " + " ".join(wait))
+            if util.run(wait).returncode:
+                util.die(f"no repository of {wait_target} has {nvr}")
+    if not args.dry_run and not args.scratch:
+        util.info(
+            "Koji builds complete. Run 'review-status' to check review tickets "
+            "(or create a Bodhi update for branched releases)."
+        )
+
+
 def cmd_sidetag(args) -> None:
     """Build the packages of a chain in one Koji side-tag, stage by stage."""
     if not shutil.which("koji"):
@@ -293,6 +423,8 @@ def cmd_sidetag(args) -> None:
             util.die(
                 f"stage {i} failed ({', '.join(task_link(t) for t in tasks)}); fix and resubmit this stage"
             )
+        for pkg, task in zip(stage, tasks):
+            _record_built(pkg, target=tag, task=task, sidetag_name=tag)
         if i == len(stages):
             continue
         # the next stage's buildroot must contain this stage's builds, so ask for a
