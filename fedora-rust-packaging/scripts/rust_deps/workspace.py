@@ -20,6 +20,7 @@ from . import fedora
 from . import packages
 from . import resolver
 from . import util
+from . import versions
 
 
 # What each answer means for the project's spec.
@@ -176,11 +177,13 @@ def items(
                 + ", ".join(f"'{f}'" for f in r.enabled_by)
                 + f" feature of {r.required_by}"
             )
+    dev_only = manifest.dev_only()
     for item in found.values():
         item.reqs = sorted(set(item.reqs))
         item.needed_by = sorted(set(item.needed_by))
-        if item.crate in manifest.dev_only():
+        if item.crate in dev_only:
             item.notes.append("only a member's tests need it")
+        item.notes = list(dict.fromkeys(item.notes))
     return sorted(found.values(), key=lambda i: (ORDER.index(i.status), i.crate, i.version))
 
 
@@ -281,22 +284,36 @@ def report(manifest: resolver.Manifest, index: fedora.FedoraIndex, local: dict) 
         # dropping a vendored crate only helps when the build actually reads
         # vendor/ (a replace-with source) and a Fedora package satisfies what
         # the workspace asks for; otherwise Cargo would be left without it
-        satisfies = {i.crate for i in found if i.status == "fedora"}
-        asked = {
-            i.crate: i
-            for i in found
-            if i.status not in ("workspace", "path", "git", "alt")
-        }
+        asked_by_crate: dict[str, list[Item]] = collections.defaultdict(list)
+        for i in found:
+            if i.status not in ("workspace", "path", "git", "alt"):
+                asked_by_crate[i.crate].append(i)
+        members = {m.crate for m in manifest.members}
         drop = 0
         for name, version in vendored:
             have = index.versions(name)
             label = f"{name} {version}".strip()
-            if name in {m.crate for m in manifest.members}:
+            items_for = asked_by_crate.get(name, [])
+            matching_item = next(
+                (
+                    i
+                    for i in items_for
+                    if not version
+                    or (i.version and versions.req_matches(f"^{version}", i.version))
+                    or any(versions.req_matches(r, version) for r in i.reqs)
+                ),
+                items_for[0] if len(items_for) == 1 else None,
+            )
+            if name in members:
                 drop += 1
                 util.info(
                     f"DROP      {util.ljust_visible(label, 26)}it is a workspace member; vendor/ holds a copy of it"
                 )
-            elif name in satisfies and replaced:
+            elif (
+                matching_item
+                and matching_item.status == "fedora"
+                and replaced
+            ):
                 drop += 1
                 util.info(
                     f"DROP      {util.ljust_visible(label, 26)}Fedora has {', '.join(have[-3:])} and it satisfies the workspace requirement: remove it from vendor/ and build against crate({name})"
@@ -305,8 +322,8 @@ def report(manifest: resolver.Manifest, index: fedora.FedoraIndex, local: dict) 
                 util.info(
                     f"KEEP      {util.ljust_visible(label, 26)}vendor/ is not configured as a replacement source (.cargo/config.toml has no replace-with): the build does not read this copy"
                 )
-            elif name in asked:
-                item = asked[name]
+            elif matching_item:
+                item = matching_item
                 if item.status == "update":
                     why = f"Fedora has {', '.join(have[-3:])}, which does not satisfy {', '.join(item.reqs)}: update that package, make a compat package, or keep it vendored"
                 elif item.status == "features":
@@ -318,7 +335,7 @@ def report(manifest: resolver.Manifest, index: fedora.FedoraIndex, local: dict) 
                 util.info(f"KEEP      {util.ljust_visible(label, 26)}{why}")
             elif have:
                 util.info(
-                    f"KEEP      {util.ljust_visible(label, 26)}Fedora has {', '.join(have[-3:])}, but nothing in the workspace asks for it: the vendored copy is unused"
+                    f"KEEP      {util.ljust_visible(label, 26)}Fedora has {', '.join(have[-3:])}, but nothing in the workspace asks for it directly (transitive dep or unused)"
                 )
             else:
                 util.info(

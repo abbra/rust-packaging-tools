@@ -135,7 +135,7 @@ def declares_workspace(manifest: Path) -> bool:
         table = tomllib.loads(manifest.read_text()).get("workspace")
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
         return False
-    return isinstance(table, dict) and bool(set(table) - {"metadata"})
+    return isinstance(table, dict) and set(table) != {"metadata"}
 
 
 def workspace_root(manifest: Path) -> Path:
@@ -144,6 +144,7 @@ def workspace_root(manifest: Path) -> Path:
     A member manifest's [workspace.metadata] is not such a declaration; without
     one, the manifest's own directory is the root.
     """
+    manifest = manifest.resolve()
     for d in [manifest.parent, *manifest.parent.parents]:
         if declares_workspace(d / "Cargo.toml"):
             return d
@@ -295,7 +296,8 @@ def path_requirements(
         table = toml.get(key) or {}
         for name, spec in list(table.items()):
             if isinstance(spec, dict) and spec.get("workspace"):
-                base = dict(inherited.get(name) or {})
+                raw = inherited.get(name)
+                base = {"version": raw} if isinstance(raw, str) else dict(raw or {})
                 base.update({k: v for k, v in spec.items() if k != "workspace"})
                 table[name] = base or {"version": "*"}
     _, enabled, dep_features = archives.feature_closure(declared, {"default"})
@@ -304,6 +306,7 @@ def path_requirements(
         if versions.is_foreign(d.get("target")):
             continue
         alias = d["name"]
+        optional = bool(d["optional"])
         if d["path"]:
             nested = str(manifest.parent / d["path"])
             out.append(
@@ -315,11 +318,13 @@ def path_requirements(
                     required_by=crate,
                     source="path",
                     path=nested,
+                    optional=optional,
+                    default_enabled=alias in enabled,
                 )
             )
-            out.extend(path_requirements(nested, d["crate_id"], seen))
+            if not optional or alias in enabled:
+                out.extend(path_requirements(nested, d["crate_id"], seen))
             continue
-        optional = bool(d["optional"])
         out.append(
             Requirement(
                 crate=d["crate_id"],
@@ -394,8 +399,10 @@ def resolve(
                 n = needed.setdefault(
                     key, Needed(name, fv, "features", index.versions(name))
                 )
+                n.status = "features"
                 n.needed_by.add(why)
                 n.reqs.add(req)
+                n.features |= set(feats)
                 n.missing_features = sorted(set(n.missing_features) | set(miss))
             elif report_provided:
                 _provided(needed, name, fv, "fedora", index.versions(name), req, why, feats)
@@ -418,25 +425,33 @@ def resolve(
             n.needed_by.add(why)
             n.reqs.add(req)
         n.features |= new_feats
-        _, enabled, _ = archives.feature_closure(v.get("features") or {}, n.features)
+        _, enabled, dep_features = archives.feature_closure(
+            v.get("features") or {}, n.features
+        )
         n.missing_optional, n.missing_dev = [], []
         for d in cratesio.crate_dependencies(name, v["num"]):
             if versions.is_foreign(d.get("target")):
                 continue
             dn, dreq = d["crate_id"], d["req"]
+            alias = d.get("name") or dn
             available = index.best(dn, dreq) or (
                 dn in local
                 and local[dn].version
                 and versions.req_matches(dreq, local[dn].version)
             )
-            dfeats = list(d["features"]) + (
-                ["default"] if d["default_features"] else []
+            forwarded = dep_features.get(alias, set()) | dep_features.get(dn, set())
+            dfeats = list(
+                dict.fromkeys(
+                    list(d["features"])
+                    + (["default"] if d["default_features"] else [])
+                    + sorted(forwarded)
+                )
             )
             if d["kind"] == "dev":
                 if not available:
                     n.missing_dev.append(f"{dn} {dreq}")
                 continue
-            if d["optional"] and dn not in enabled:
+            if d["optional"] and alias not in enabled and dn not in enabled:
                 if not available:
                     n.missing_optional.append(f"{dn} {dreq}")
                 continue
