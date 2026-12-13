@@ -48,7 +48,7 @@ TUI_PLAYBOOKS = {
     "copr": TuiPlaybook(requires=("copr-cli",)),
     "copr-log": TuiPlaybook(requires=("copr-cli",)),
     "copr-status": TuiPlaybook(result="copr-status", requires=("copr-cli",)),
-    "tmt": TuiPlaybook(requires=("mock",)),
+    "tmt": TuiPlaybook(),
     "review": TuiPlaybook(requires=("fedora-review", "mock")),
     "review-request": TuiPlaybook(result="review-request"),
     "review-plan": TuiPlaybook(result="review-plan"),
