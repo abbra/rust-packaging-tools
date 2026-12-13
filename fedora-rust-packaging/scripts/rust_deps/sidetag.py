@@ -70,9 +70,13 @@ def update_state(pkg: packages.LocalPackage) -> dict | None:
 
 def dist_git_ref(checkout: Path, origin: str, ref: str) -> str | None:
     """The commit dist-git has for that branch (anonymously; nothing local changes)."""
-    out = util.run(
+    res = util.run(
         ["git", "ls-remote", origin, f"refs/heads/{ref}"], capture_output=True
-    ).stdout.split()
+    )
+    if res.returncode:
+        util.warn(f"git ls-remote {origin} {ref} failed: {res.stderr.strip()}")
+        return None
+    out = res.stdout.split()
     return out[0] if out else None
 
 
@@ -116,16 +120,21 @@ def build_url(pkg: packages.LocalPackage) -> str | None:
         util.action(f"{pkg.crate}: {checkout} has no origin; 'dist-git {pkg.crate}' again")
         return None
     push = f"git -C {checkout} push origin {branch}:refs/heads/{branch}"
-    for ref in [branch, state.get("target", "rawhide")]:
+    mismatches = []
+    for ref in dict.fromkeys([branch, state.get("target", "rawhide")]):
         if not (sha := dist_git_ref(checkout, origin, ref)):
             continue
         if why := dist_git_differs(checkout, ref, pkg):
-            util.action(
-                f"{pkg.crate}: dist-git {ref} would not test this packaging: {why}; merge the "
-                f"pull request of {branch} or push it: {push}"
-            )
-            return None
+            mismatches.append((ref, why))
+            continue
         return f"git+{anon_git_url(origin) or origin}#{sha}"
+    if mismatches:
+        ref, why = mismatches[0]
+        util.action(
+            f"{pkg.crate}: dist-git {ref} would not test this packaging: {why}; merge the "
+            f"pull request of {branch} or push it: {push}"
+        )
+        return None
     util.action(
         f"{pkg.crate}: no branch of {origin} has the update; Koji cannot build from a "
         f"fork — merge the pull request or push it: {push}"
@@ -141,6 +150,11 @@ def base_tag(target: str) -> str:
     return t["build_tag_name"]
 
 
+def _sidetag_key(tag: str) -> tuple[int, str]:
+    tail = tag.rsplit("-", 1)[-1]
+    return (int(tail), tag) if tail.isdigit() else (0, tag)
+
+
 def my_sidetags(base: str) -> list[str]:
     """Side-tags of that base tag belonging to the running user, oldest first."""
     res = util.run(
@@ -148,7 +162,7 @@ def my_sidetags(base: str) -> list[str]:
     )
     if res.returncode:
         util.die(f"koji list-sidetags failed (Kerberos ticket?):\n{res.stderr}")
-    return sorted(res.stdout.split())
+    return sorted(res.stdout.split(), key=_sidetag_key)
 
 
 def create_sidetag(base: str, dry_run: bool) -> str:
@@ -189,10 +203,9 @@ OPEN_STATES = ["NEW", "ASSIGNED", "MODIFIED", "ON_QA", "RELEASE_PENDING", "POST"
 
 def open_bugs(**query) -> list[dict]:
     """A Bugzilla search limited to tickets that are not closed yet."""
-    q = urllib.parse.urlencode(
-        {**query, "bug_status": OPEN_STATES, "query_format": "advanced"}, doseq=True
+    return reviewstatus.bz_search(
+        {**query, "bug_status": OPEN_STATES, "query_format": "advanced"}
     )
-    return reviewstatus.bz_rest(f"bug?{q}")["bugs"]
 
 
 def tracker_bugs(pkgs: list[packages.LocalPackage]) -> list[int]:
@@ -209,6 +222,7 @@ def tracker_bugs(pkgs: list[packages.LocalPackage]) -> list[int]:
     for bug in open_bugs(
         product="Fedora",
         component=[p.rpm_name for p in pkgs],
+        summary="is available",
         include_fields="id,summary",
     ):
         for pkg in pkgs:
@@ -238,7 +252,18 @@ def cmd_sidetag(args) -> None:
     """Build the packages of a chain in one Koji side-tag, stage by stage."""
     if not shutil.which("koji"):
         util.die("koji is needed to build in a side-tag: dnf install koji")
+    extra_bugs: list[int] = []
+    for b in (args.bugs or "").split(","):
+        if b.strip():
+            if not b.strip().isdigit():
+                util.die(f"--bugs expects comma-separated numeric bug IDs, got {b.strip()!r}")
+            extra_bugs.append(int(b.strip()))
     stages = build.build_stages(packages.select(args.root, args.crates, args.all), args.root)
+    if len(stages) > 1 and not args.wait and not args.dry_run:
+        util.die(
+            f"this chain has {len(stages)} dependency stages: pass --wait so each stage enters "
+            "the side-tag repository before the next stage builds"
+        )
     urls = {}
     for s in stages:
         for p in s:
@@ -251,8 +276,8 @@ def cmd_sidetag(args) -> None:
     if not stages:
         util.die("no package here has a prepared dist-git update; run 'dist-git' first")
     base = base_tag(args.target)
-    own = my_sidetags(base)
-    if own and not args.new:
+    own = [] if args.new else my_sidetags(base)
+    if own:
         tag = own[0]
         util.info(f"reusing side-tag {tag} (of {base}); --new for another one")
     else:
@@ -264,9 +289,10 @@ def cmd_sidetag(args) -> None:
         if args.dry_run or not args.wait:
             continue
         # a later stage's buildroot must contain the earlier one: wait for the repo
-        for task in tasks:
-            if util.run([*KCLI, "watch-task", str(task)]).returncode:
-                util.die(f"task {task_link(task)} failed; fix and resubmit this stage")
+        if tasks and util.run([*KCLI, "watch-task", *(str(t) for t in tasks)]).returncode:
+            util.die(
+                f"stage {i} failed ({', '.join(task_link(t) for t in tasks)}); fix and resubmit this stage"
+            )
         if i == len(stages):
             continue
         # the next stage's buildroot must contain this stage's builds, so ask for a
@@ -275,12 +301,12 @@ def cmd_sidetag(args) -> None:
         util.info("$ " + " ".join(wait))
         if util.run(wait).returncode:
             util.die(f"no repository of {tag} has the builds of stage {i}")
-    named = sorted(
-        {
-            *update_bugs([p for s in stages for p in s]),
-            *(int(b) for b in (args.bugs or "").split(",") if b.strip()),
-        }
-    )
+    try:
+        auto_bugs = update_bugs([p for s in stages for p in s])
+    except Exception as exc:
+        util.warn(f"could not query Bugzilla for related bugs: {exc}")
+        auto_bugs = []
+    named = sorted({*auto_bugs, *extra_bugs})
     if named:
         util.info(
             "The update closes: "

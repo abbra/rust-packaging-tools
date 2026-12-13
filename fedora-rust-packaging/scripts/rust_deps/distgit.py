@@ -13,8 +13,6 @@ import textwrap
 import time
 import tomllib
 import urllib.error
-import urllib.parse
-import urllib.request
 
 from . import build
 from . import config
@@ -115,8 +113,12 @@ def adopt(
     util.info(f"   files: {', '.join(files)}")
     if dry_run:
         return True
+    downloaded = {
+        n: reviewrequest._get(f"{DIST_GIT}/rpms/{name}/raw/{commit}/f/{n}")
+        for n in files
+    }
     backup = pkg.dir / ".rust-deps-backup" / f"adopt-{time.strftime('%Y%m%d-%H%M%S')}"
-    backup.mkdir(parents=True)
+    backup.mkdir(parents=True, exist_ok=True)
     for f in [
         pkg.config_file,
         pkg.edits_file,
@@ -126,15 +128,12 @@ def adopt(
     ]:
         if f.exists() and not (backup / f.name).exists():
             shutil.move(str(f), backup / f.name)
-    for n in files:
-        (pkg.dir / n).write_bytes(
-            reviewrequest._get(f"{DIST_GIT}/rpms/{name}/raw/{commit}/f/{n}")
-        )
+    for n, content in downloaded.items():
+        (pkg.dir / n).write_bytes(content)
     pkg.edits_file.write_text(
         "# Adopted from Fedora's dist-git: Cargo.toml changes are in the hand-made\n"
         f"# {pkg.crate}-fix-metadata.diff, as there.  Edits here would replace it.\n"
     )
-    (pkg.dir / config.DIST_GIT_FILE).write_text(marker)
     util.info(f"   earlier configuration kept in {backup}")
     if not regen.regen(
         packages.LocalPackage(pkg.crate, pkg.dir, pkg.version, pkg.name), version
@@ -144,7 +143,8 @@ def adopt(
             "not apply to this version, update it (rust2rpm -p) or express it in cargo-toml-edits.toml"
         )
         return False
-    new = packages.local_packages(pkg.dir.parent)[pkg.crate]
+    (pkg.dir / config.DIST_GIT_FILE).write_text(marker)
+    new = packages.reload_package(pkg.dir) or pkg
     if version == fedora_version:
         changed, total = spec_similarity(new.spec.read_text(), spec)
         util.info(
@@ -193,7 +193,8 @@ def update_files(pkg: packages.LocalPackage) -> tuple[dict[str, Path], list[Path
         repo[config.PACKIT_FILE] = pkg.dir / config.PACKIT_FILE
     tests = pkg.dir / "tests" / "rust-deps"
     for f in sorted(tests.iterdir()) if tests.is_dir() else []:
-        repo[f"tests/rust-deps/{f.name}"] = f
+        if f.is_file():
+            repo[f"tests/rust-deps/{f.name}"] = f
     return repo, lookaside
 
 
@@ -289,7 +290,7 @@ def prepare_update(
         util.info(
             f"   would put the local packaging in {checkout}: on"
             + (
-                " rawhide, the repository our request created"
+                f" {branch}, the repository our request created"
                 if requested
                 else f" update-{pkg.version} from origin/{branch}"
             )
@@ -337,7 +338,10 @@ def prepare_update(
             )
             return False
         start = [f"origin/{branch}"]
-    git(checkout, "checkout", "-q", "-B", local_branch, *start)
+    if requested and not head:
+        git(checkout, "checkout", "-q", "--orphan", local_branch)
+    else:
+        git(checkout, "checkout", "-q", "-B", local_branch, *start)
     old_spec = git(checkout, "show", f"HEAD:{name}.spec", check=False).stdout
     old_config = git(checkout, "show", "HEAD:rust2rpm.toml", check=False).stdout
     repo, lookaside = update_files(pkg)
@@ -419,11 +423,24 @@ def prepare_update(
 def ssh_fork_url(url: str) -> str | None:
     """The ssh form of a fork's https URL; its path names the FAS account."""
     m = re.match(r"https?://[^/]+/forks/([^/]+)/(.+)$", url)
-    return f"ssh://{m.group(1)}@pkgs.fedoraproject.org/forks/{m.group(1)}/{m.group(2)}" if m else None
+    return (
+        f"ssh://{m.group(1)}@pkgs.fedoraproject.org/forks/{m.group(1)}/{m.group(2)}"
+        if m
+        else None
+    )
 
 
-def push_branch(checkout: Path, remote: str, branch: str) -> None:
-    """Push the update branch to the fork; an https remote that cannot authenticate
+def _ssh_origin_url(url: str) -> str | None:
+    """The ssh form of a dist-git rpms/ https URL when RUST_DEPS_FAS is set."""
+    m = re.match(r"https?://[^/]+/(rpms/.+)$", url)
+    if not m:
+        return None
+    fas = os.environ.get("RUST_DEPS_FAS")
+    return f"ssh://{fas + '@' if fas else ''}pkgs.fedoraproject.org/{m.group(1)}"
+
+
+def push_branch(checkout: Path, remote: str, branch: str, force: bool = True) -> None:
+    """Push the update branch to the remote; an https remote that cannot authenticate
     is retried over ssh.
 
     'fedpkg fork' makes an https remote, and dist-git's https git has no
@@ -431,23 +448,48 @@ def push_branch(checkout: Path, remote: str, branch: str) -> None:
     per-host OAuth client id that dist-git does not publish); pkgs.
     fedoraproject.org serves the same repository over ssh with the FAS key.
     """
-    res = git(checkout, "push", "-q", "-f", remote, branch, check=False)
+    flags = ["-q", "-f"] if force else ["-q"]
+    res = git(checkout, "push", *flags, remote, branch, check=False)
     if not res.returncode:
         return
     url = git(checkout, "remote", "get-url", remote).stdout.strip()
-    if not (ssh := ssh_fork_url(url)):
+    ssh = ssh_fork_url(url) or (None if force else _ssh_origin_url(url))
+    if not ssh:
         util.die(
-            f"git push -f {remote} {branch} failed in {checkout}:\n{res.stderr}\n"
+            f"git push {'-f ' if force else ''}{remote} {branch} failed in {checkout}:\n{res.stderr}\n"
             f"if {remote} is a dist-git remote, its https URL cannot authenticate: "
             f"git -C {checkout} remote set-url {remote} ssh://<fas>@pkgs.fedoraproject.org/<path>"
         )
     util.warn(f"{remote} over https did not authenticate; trying {ssh}")
-    if git(checkout, "push", "-q", "-f", ssh, branch, check=False).returncode:
-        util.die(f"git push -f {remote} {branch} failed in {checkout}:\n{res.stderr}")
+    ssh_res = git(checkout, "push", *flags, ssh, branch, check=False)
+    if ssh_res.returncode:
+        util.die(
+            f"git push {'-f ' if force else ''}{remote} {branch} failed in {checkout}:\n{ssh_res.stderr}"
+        )
     git(checkout, "remote", "set-url", remote, ssh)
 
 
-def push_update(pkg: packages.LocalPackage) -> bool:
+def _upload_lookaside_and_amend(
+    pkg: packages.LocalPackage, checkout: Path, lookaside: list[str]
+) -> bool:
+    if lookaside:
+        res = util.run(
+            ["fedpkg", "new-sources", *lookaside],
+            cwd=checkout,
+            capture_output=True,
+        )
+        if res.returncode:
+            util.action(
+                f"{pkg.crate}: uploading to the lookaside cache failed (packagers only; Kerberos ticket?):\n"
+                f"{res.stdout}{res.stderr}"
+            )
+            return False
+    if git(checkout, "diff", "--quiet", check=False).returncode:
+        git(checkout, "commit", "-q", "--amend", "--no-edit", "-a")
+    return True
+
+
+def push_update(pkg: packages.LocalPackage, dry_run: bool = False) -> bool:
     """Fork (once), upload the sources to the lookaside cache, push the branch to the fork;
     for a repository the request just created, push rawhide to origin."""
     f = pkg.dir / UPDATE_STATE
@@ -461,23 +503,26 @@ def push_update(pkg: packages.LocalPackage) -> bool:
         return False
     state = json.loads(f.read_text())
     checkout = Path(state["checkout"])
+    if not checkout.is_dir():
+        util.action(f"{pkg.crate}: checkout {checkout} is gone; run 'dist-git {pkg.crate}' again")
+        return False
+    if state.get("version") != pkg.version:
+        util.action(
+            f"{pkg.crate}: prepared update is {state.get('version')}, local package is {pkg.version}; "
+            f"run 'dist-git {pkg.crate}' again"
+        )
+        return False
+    if dry_run:
+        target = "origin" if state.get("first") else "fork"
+        if state.get("lookaside"):
+            util.info(f"   would upload to lookaside: {' '.join(state['lookaside'])}")
+        util.info(f"   would push {state['branch']} from {checkout} to {target}")
+        return True
     if state.get("first"):
         # the repository our request created: the first push is rawhide itself, no fork
-        if state["lookaside"]:
-            res = util.run(
-                ["fedpkg", "new-sources", *state["lookaside"]],
-                cwd=checkout,
-                capture_output=True,
-            )
-            if res.returncode:
-                util.action(
-                    f"{pkg.crate}: uploading to the lookaside cache failed (packagers only; Kerberos ticket?):\n"
-                    f"{res.stdout}{res.stderr}"
-                )
-                return False
-        if git(checkout, "status", "--porcelain", check=False).stdout.strip():
-            git(checkout, "commit", "-q", "--amend", "--no-edit", "-a")
-        git(checkout, "push", "-q", "origin", state["branch"])
+        if not _upload_lookaside_and_amend(pkg, checkout, state.get("lookaside", [])):
+            return False
+        push_branch(checkout, "origin", state["branch"], force=False)
         head = git(checkout, "rev-parse", "HEAD").stdout.strip()
         (pkg.dir / config.DIST_GIT_FILE).write_text(
             "# In Fedora's dist-git: the repository came from our review request and this\n"
@@ -502,20 +547,12 @@ def push_update(pkg: packages.LocalPackage) -> bool:
             )
             return False
         remotes = [r for r in git(checkout, "remote").stdout.split() if r != "origin"]
-    fork = remotes[0]
-    res = util.run(
-        ["fedpkg", "new-sources", *state["lookaside"]],
-        cwd=checkout,
-        capture_output=True,
-    )
-    if res.returncode:
-        util.action(
-            f"{pkg.crate}: uploading to the lookaside cache failed (packagers only; Kerberos ticket?):\n"
-            f"{res.stdout}{res.stderr}"
-        )
+    if not remotes:
+        util.action(f"{pkg.crate}: fedpkg fork succeeded but added no git remote in {checkout}")
         return False
-    if git(checkout, "status", "--porcelain", check=False).stdout.strip():
-        git(checkout, "commit", "-q", "--amend", "--no-edit", "-a")
+    fork = remotes[0]
+    if not _upload_lookaside_and_amend(pkg, checkout, state.get("lookaside", [])):
+        return False
     push_branch(checkout, fork, state["branch"])
     user = re.search(r"forks/([^/]+)/", git(checkout, "remote", "get-url", fork).stdout)
     url = (
@@ -542,6 +579,7 @@ def request_repo(pkg: packages.LocalPackage, dry_run: bool) -> bool:
             )
             return False
         bug = found["id"]
+        util.info(f"   using review ticket #{bug}: {found['summary']}")
     bug = reviewstatus.bz_rest(
         f"bug/{bug}?include_fields=id,summary,status,resolution,creator,flags"
     )["bugs"][0]
@@ -573,14 +611,13 @@ def request_repo(pkg: packages.LocalPackage, dry_run: bool) -> bool:
         r"SRPM URL:\s*(\S+)",
         "\n".join(c["text"] for c in comments if c["creator"] == bug["creator"]),
     )
-    if posted and nvr not in posted[-1]:
+    if posted and not reviewrequest.posted_srpm_matches(posted[-1], nvr):
         util.action(
             f"{pkg.crate}: the approved SRPM is {posted[-1].rsplit('/', 1)[-1]},"
             f" the local package is {nvr}; post the new URLs: copr --wait, then 'review-request --file'"
         )
         return False
-    try:
-        reviewrequest._get(f"{DIST_GIT}/api/0/rpms/{pkg.rpm_name}")
+    if reviewrequest.dist_git_has(pkg.rpm_name):
         if not dry_run:
             # the approved review created the repository: 'dist-git' may fill it
             (pkg.dir / reviewrequest.REPO_REQUEST).write_text(
@@ -590,9 +627,6 @@ def request_repo(pkg: packages.LocalPackage, dry_run: bool) -> bool:
             f"   the repository exists: 'dist-git {pkg.crate}' clones it and puts the local packaging there"
         )
         return True
-    except urllib.error.HTTPError as e:
-        if e.code != 404:
-            raise
     if (pkg.dir / reviewrequest.REPO_REQUEST).exists():
         util.info(
             f"   already requested (ticket {json.loads((pkg.dir / reviewrequest.REPO_REQUEST).read_text())['bug']}):"
@@ -665,7 +699,7 @@ def cmd_dist_git(args) -> None:
     for pkg in pkgs:
         util.info(f"== {pkg.rpm_name} {pkg.version}")
         ok = (
-            push_update(pkg)
+            push_update(pkg, args.dry_run)
             if args.push
             else prepare_update(
                 pkg, top.expanduser().resolve(), args.branch, args.dry_run
