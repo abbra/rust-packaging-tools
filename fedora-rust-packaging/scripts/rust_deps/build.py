@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import re
+import shlex
 import shutil
 import sys
 
@@ -76,7 +77,11 @@ def cmd_order(args) -> None:
 
 
 def srpm_of(pkg: packages.LocalPackage) -> Path:
-    found = sorted(pkg.dir.glob(f"{pkg.rpm_name}-{pkg.version}-*.src.rpm"))
+    packages.require_spec(pkg)
+    found = sorted(
+        pkg.dir.glob(f"{pkg.rpm_name}-{pkg.version}-*.src.rpm"),
+        key=lambda p: p.stat().st_mtime_ns,
+    )
     if not found:
         util.die(
             f"{pkg.crate}: no SRPM for {pkg.version}; run 'rust-deps srpm {pkg.crate}'"
@@ -97,7 +102,7 @@ def cmd_mock_chain(args) -> None:
                 util.info(f"   rebuilding {old.name}: removing the earlier result")
                 shutil.rmtree(old)
     cmd = ["mock", "-r", args.chroot, "--chain", "--localrepo", str(repo), *srpms]
-    util.info("$ " + " ".join(cmd))
+    util.info("$ " + shlex.join(cmd))
     if args.dry_run:
         return
     sys.exit(util.run(cmd).returncode)
@@ -116,6 +121,7 @@ def copr_submit(
     the next stage would wait for the first build of a stage alone.  An
     empty chroot list means all chroots of the project.
     """
+    srpms = {p.crate: str(srpm_of(p)) for s in plan for p, _ in s}
     after = None
     ids = []
     for i, stage in enumerate(plan, 1):
@@ -136,9 +142,9 @@ def copr_submit(
                 *(a for c in chroots for a in ("-r", c)),
                 *chain,
                 project,
-                str(srpm_of(p)),
+                srpms[p.crate],
             ]
-            util.info("$ " + " ".join(cmd))
+            util.info("$ " + shlex.join(cmd))
             if dry_run:
                 bid = f"DRYRUN-{len(ids) + 1}"
             else:
@@ -166,10 +172,7 @@ def limit_to_targets(
     """Drop the chroots a package is not built for (targets.toml, or adopted: where a target has it)."""
     if not any(p.limited for s in plan for p, _ in s):
         return plan
-    owner, _, name = project.partition("/")
-    all_chroots = sorted(
-        copr.copr_api("project/", ownername=owner, projectname=name)["chroot_repos"]
-    )
+    all_chroots = targets.project_chroots(project)
     out = []
     for s in plan:
         stage = []
@@ -200,6 +203,9 @@ def cmd_copr(args) -> None:
     else:
         plan = [[(p, args.chroot) for p in s] for s in stages]
     plan = limit_to_targets(plan, args.project)
+    if not any(plan):
+        util.info("nothing to submit")
+        return
     if not args.force:
         pairs = [
             (p, cs or targets.project_chroots(args.project))
@@ -216,7 +222,9 @@ def cmd_copr(args) -> None:
                 "or pass --force to submit anyway"
             )
     ids = copr_submit(plan, args.project, args.dry_run)
-    if args.wait and not args.dry_run:
+    if args.wait and ids and not args.dry_run:
         util.info("waiting for the builds to finish")
         if util.run(["copr-cli", "watch-build", *ids]).returncode:
-            util.die("COPR builds failed; run 'copr-status' to see why")
+            util.die(
+                f"COPR builds failed; run 'copr-status --project {args.project}' to see why"
+            )

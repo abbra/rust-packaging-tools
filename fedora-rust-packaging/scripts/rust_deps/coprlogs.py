@@ -6,8 +6,7 @@ from pathlib import Path
 import gzip
 import re
 import urllib.error
-import urllib.parse
-import urllib.request
+import zlib
 
 from . import build
 from . import config
@@ -106,10 +105,10 @@ def fetch_copr_log(
         return copr.CoprState.fetch_log(build_id, chroot, result_url)
     try:
         data = reviewrequest._get(result_url.rstrip("/") + "/builder-live.log")
-    except (urllib.error.URLError, OSError):
+        if data[:2] == b"\x1f\x8b":  # served compressed
+            data = gzip.decompress(data)
+    except (urllib.error.URLError, OSError, EOFError, zlib.error):
         return None
-    if data[:2] == b"\x1f\x8b":  # served compressed
-        data = gzip.decompress(data)
     path = config.CACHE_DIR / "copr-logs" / f"{build_id}-{chroot}.live.log"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
@@ -118,6 +117,7 @@ def fetch_copr_log(
 
 def cmd_copr_log(args) -> None:
     pkg = packages.select(args.root, [args.crate], False)[0]
+    packages.require_spec(pkg)
     state = copr.CoprState(args.project, args.root)
     evr = reviewrequest.spec_query(pkg.spec, "%{version}-%{release}")
     for build in state.builds(pkg, evr):
@@ -146,11 +146,22 @@ def cmd_copr_log(args) -> None:
         util.die(f"cannot download the log from {bc['result_url']}")
     util.info(f"log: {path}")
     text = path.read_text(errors="replace")
+    if args.tail is not None and args.tail <= 0:
+        util.die("--tail must be a positive integer")
     if args.grep:
-        rx = re.compile(args.grep)
-        for i, ln in enumerate(text.splitlines(), 1):
-            if rx.search(ANSI_RE.sub("", ln)):
-                util.info(f"{i:6}: {ANSI_RE.sub('', ln)}")
+        try:
+            rx = re.compile(args.grep)
+        except re.error as exc:
+            util.die(f"invalid --grep regex {args.grep!r}: {exc}")
+        matched = [
+            f"{i:6}: {clean}"
+            for i, ln in enumerate(text.splitlines(), 1)
+            if rx.search(clean := ANSI_RE.sub("", ln))
+        ]
+        if args.tail:
+            matched = matched[-args.tail :]
+        for ln in matched:
+            util.info(ln)
         return
     if args.tail:
         for ln in text.splitlines()[-args.tail :]:
