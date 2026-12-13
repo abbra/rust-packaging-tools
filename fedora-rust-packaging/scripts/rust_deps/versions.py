@@ -13,9 +13,14 @@ except ImportError:  # pragma: no cover
     sys.exit("rust-deps: python3-cargo2rpm is required (dnf install rust2rpm)")
 
 
+def crate_version(v: str) -> str:
+    """Convert an RPM Version (which uses '~' for pre-releases) to SemVer."""
+    return v.replace("~", "-")
+
+
 def parse_version(v: str) -> Version | None:
     try:
-        return Version.parse(v)
+        return Version.parse(crate_version(v))
     except Exception:
         return None
 
@@ -34,7 +39,7 @@ def is_foreign(target: str | None) -> bool:
     if not target:
         return False
     if not target.startswith("cfg("):
-        return "linux" not in target
+        return "linux" not in target or bool(config.FOREIGN_RE.search(target))
     if "not(" in target or re.search(r"\bunix\b|linux", target):
         return False
     return bool(config.FOREIGN_RE.search(target))
