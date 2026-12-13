@@ -13,6 +13,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 from . import archives
 from . import config
@@ -53,8 +54,11 @@ class Conflict:
     @classmethod
     def parse(cls, m: re.Match) -> "Conflict | None":
         nevra1, repo1, nevra2, repo2 = m.groups()
-        n1, v1, _ = nevra1.rsplit("-", 2)
-        n2, v2, _ = nevra2.rsplit("-", 2)
+        p1, p2 = nevra1.rsplit("-", 2), nevra2.rsplit("-", 2)
+        if len(p1) != 3 or len(p2) != 3:
+            return None
+        n1, v1, _ = p1
+        n2, v2, _ = p2
         crate = re.fullmatch(r"rust-(.+?)(?:\+[^+]+)?-devel", n1)
         if n1 != n2 or not crate:
             return None
@@ -210,7 +214,7 @@ def target_index(chroot: str, refresh: bool = False) -> fedora.FedoraIndex:
         if re.search(r"-(\d+|rawhide)-[^-]+$", chroot)
         else chroot
     )
-    if rel not in _TARGET_INDEX:
+    if refresh or rel not in _TARGET_INDEX:
         _TARGET_INDEX[rel] = fedora.fedora_index(refresh, f"{rel}-x86_64")
     return _TARGET_INDEX[rel]
 
@@ -343,21 +347,29 @@ class CoprState:
     def diagnose(self, pkg: packages.LocalPackage) -> PackageDiag:
         if pkg.crate in self._diag:
             return self._diag[pkg.crate]
+        packages.require_spec(pkg)
         evr = reviewrequest.spec_query(pkg.spec, "%{version}-%{release}")
         builds = self.builds(pkg, evr)
         diag = PackageDiag(pkg, evr, builds[0] if builds else None, {})
         self._diag[pkg.crate] = diag
-        # each chroot from the newest build that has it: a retry covers only
-        # the chroots that failed, so older builds hold the others' results
-        for build in builds:
-            for bc in copr_api("build-chroot/list/", build_id=build["id"])["items"]:
-                if bc["name"] not in diag.chroots and pkg.builds_in(bc["name"]):
-                    diag.chroots[bc["name"]] = self.diagnose_chroot(pkg, build, bc)
-                    diag.chroots[bc["name"]].build = build["id"]
-        if not builds:  # never built: its local dependencies may need a build too
-            for dep in sorted(set(self.dep_kinds(pkg)) & set(self.local)):
-                if dep != pkg.crate and self.local[dep].version:
-                    self.diagnose(self.local[dep])
+        in_prog = getattr(self, "_in_progress", None)
+        if in_prog is None:
+            in_prog = self._in_progress = set()
+        in_prog.add(pkg.crate)
+        try:
+            # each chroot from the newest build that has it: a retry covers only
+            # the chroots that failed, so older builds hold the others' results
+            for build in builds:
+                for bc in copr_api("build-chroot/list/", build_id=build["id"])["items"]:
+                    if bc["name"] not in diag.chroots and pkg.builds_in(bc["name"]):
+                        diag.chroots[bc["name"]] = self.diagnose_chroot(pkg, build, bc)
+                        diag.chroots[bc["name"]].build = build["id"]
+            if not builds:  # never built: its local dependencies may need a build too
+                for dep in sorted(set(self.dep_kinds(pkg)) & set(self.local)):
+                    if dep != pkg.crate and self.local[dep].version:
+                        self.diagnose(self.local[dep])
+        finally:
+            in_prog.discard(pkg.crate)
         return diag
 
     def diagnose_chroot(
@@ -380,35 +392,36 @@ class CoprState:
             d.notes.append("build log not available")
             return d
         text = d.log.read_text(errors="replace")
+        lines = [re.sub(r"\x1b\[[0-9;]*m", "", ln) for ln in text.splitlines()]
         missing: dict[tuple, MissingReq] = (
             {}
         )  # features of one crate requirement together
-        for ln in text.splitlines():
+        for ln in lines:
             if m := MISSING_RE.search(ln):
                 req = MissingReq.parse(m.group(1) or m.group(2))
                 have = missing.setdefault(req.key(), req)
                 have.features += [f for f in req.features if f not in have.features]
-        conflicts = log_conflicts(text.splitlines())
-        if conflicts and not missing:
-            verdicts = [self.check_conflict(pkg, chroot, c, d) for c in conflicts]
+        conflicts = log_conflicts(lines)
+        verdicts: list[str] = []
+        if conflicts:
+            verdicts += [self.check_conflict(pkg, chroot, c, d) for c in conflicts]
+        if missing:
+            verdicts += [self.check_missing(pkg, chroot, req, d) for req in missing.values()]
+        if verdicts:
             d.verdict = max(verdicts, key=VERDICT_RANK.__getitem__)
             return d
-        if not missing:
-            errors = list(
-                dict.fromkeys(
-                    ln.strip()
-                    for ln in text.splitlines()
-                    if BUILD_ERROR_RE.match(ln.strip())
-                )
+        errors = list(
+            dict.fromkeys(
+                ln.strip()
+                for ln in lines
+                if BUILD_ERROR_RE.match(ln.strip())
             )
-            d.notes += [f"build error: {e}" for e in errors[:8]] or [
-                "failed; no known error pattern in the log"
-            ]
-            if len(errors) > 8:
-                d.notes.append(f"… {len(errors) - 8} more error line(s) in the log")
-            return d
-        verdicts = [self.check_missing(pkg, chroot, req, d) for req in missing.values()]
-        d.verdict = max(verdicts, key=VERDICT_RANK.__getitem__)
+        )
+        d.notes += [f"build error: {e}" for e in errors[:8]] or [
+            "failed; no known error pattern in the log"
+        ]
+        if len(errors) > 8:
+            d.notes.append(f"… {len(errors) - 8} more error line(s) in the log")
         return d
 
     def copr_has_package(self, name: str) -> bool:
@@ -465,6 +478,11 @@ class CoprState:
         if dc and dc.verdict in ("active", "wait"):
             d.notes.append(f"{label}: now {local.rpm_name}, still building there; wait")
             return "wait"
+        if dc and dc.verdict in ("error", "blocked"):
+            d.notes.append(
+                f"{label}: now {local.rpm_name}, which failed there too; fix it first"
+            )
+            return "blocked"
         d.notes.append(f"{label}: now {local.rpm_name}; submit it, then this")
         d.via.add(local.crate)
         return "retry"
@@ -488,6 +506,11 @@ class CoprState:
         if dep and not dep.builds_in(chroot):
             dep = None  # the target's own package is meant to serve it
         if dep and dep.version and versions.req_matches(req.req, dep.version):
+            if dep.crate in getattr(self, "_in_progress", set()):
+                d.notes.append(
+                    f"{label}: cyclic build failure reference with local {dep.crate}; fix one first"
+                )
+                return "blocked"
             dd = self.diagnose(dep)
             if not dd.build:
                 d.notes.append(
@@ -548,7 +571,7 @@ class CoprState:
         ):
             try:
                 data = unpack(reviewrequest._get(f"{base}/{name}"))
-            except (urllib.error.URLError, OSError, EOFError):
+            except (urllib.error.URLError, OSError, EOFError, zlib.error):
                 continue
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)

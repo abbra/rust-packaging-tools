@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 import collections
 import json
 import os
 import re
+import shlex
 import time
 import urllib.error
-import urllib.parse
-import urllib.request
 
 from . import archives
 from . import build
@@ -92,6 +91,7 @@ def check_target(
             why += f"; the local package is {dep.version or 'not generated'}"
         problems.append(TargetProblem(req, why, True))
     # each feature subpackage requires what its feature refers to: crate(dep/feat)
+    reported_crates = {pr.req.crate for pr in problems}
     deps = {
         d["name"]: d
         for d in archives.manifest_deps(toml)
@@ -125,9 +125,9 @@ def check_target(
                     )
                 continue
             version, why = copr.target_availability(idx, rel, req)
-            if (
-                not version
-                and copr.target_availability(
+            if not version and (
+                d["crate_id"] not in reported_crates
+                or copr.target_availability(
                     idx, rel, copr.MissingReq(item, d["crate_id"], [""], d["req"])
                 )[0]
             ):
@@ -160,9 +160,17 @@ def report_target_check(
     for pkg, chroots in plan:
         if not pkg.version:
             continue
-        releases = sorted({fedora.chroot_release(c) for c in chroots})
+        rel_chroot: dict[str, str] = {}
+        for c in chroots:
+            rel = (
+                fedora.chroot_release(c)
+                if re.search(r"-(\d+|rawhide)-[^-]+$", c)
+                else c
+            )
+            rel_chroot.setdefault(rel, c)
+        releases = sorted(rel_chroot)
         results = {
-            rel: check_target(pkg, f"{rel}-x86_64", local, refresh) for rel in releases
+            rel: check_target(pkg, rel_chroot[rel], local, refresh) for rel in releases
         }
         if quiet and not any(r[0] for r in results.values()):
             continue
@@ -308,8 +316,16 @@ def group_chroots(
 
 
 def cmd_copr_status(args) -> None:
+    prev_hyperlinks = util._HYPERLINKS
     if args.json:
         util._HYPERLINKS = False
+    try:
+        _cmd_copr_status(args)
+    finally:
+        util._HYPERLINKS = prev_hyperlinks
+
+
+def _cmd_copr_status(args) -> None:
     stages = build.build_stages(
         packages.select(args.root, args.crates, args.all), args.root, warn_outside=False
     )
@@ -406,7 +422,12 @@ def cmd_copr_status(args) -> None:
     retry = [
         pd.pkg.crate
         for pd in state.diagnosed().values()
-        if not pd.build or any(cd.verdict == "retry" for cd in pd.chroots.values())
+        if not pd.build
+        or any(
+            cd.verdict == "retry"
+            for c, cd in pd.chroots.items()
+            if not args.chroot or c in args.chroot
+        )
     ]
     util.info("")
     util.info(
@@ -426,7 +447,7 @@ def cmd_copr_status(args) -> None:
             "- builds are still running: run 'copr-status' again when they have finished"
         )
     if retry:
-        me = f"rust-deps --root {args.root}"
+        me = f"rust-deps --root {shlex.quote(str(args.root))}"
         only = "".join(f" -r {c}" for c in args.chroot)
         util.info(
             f"- resubmit what can succeed now:\n    {me} copr --retry-failed --project {args.project}{only} "
@@ -471,7 +492,7 @@ def cmd_copr_status(args) -> None:
         if cd.verdict == "error"
     ]
     if errors:
-        me = f"rust-deps --root {args.root}"
+        me = f"rust-deps --root {shlex.quote(str(args.root))}"
         util.info(
             "- build errors: read the summary ('copr-log'), reproduce in mock, fix, 'srpm', then submit "
             "the package and its dependents with 'copr -r <chroot>':"
