@@ -290,6 +290,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=build.cmd_copr)
 
     sp = sub.add_parser(
+        "koji-build",
+        help="build pushed dist-git packages in Koji via 'fedpkg build', stage by stage",
+    )
+    with_sel(sp)
+    sp.add_argument(
+        "--target",
+        help="override Koji build target (default: fedpkg derives it from the dist-git branch)",
+    )
+    sp.add_argument(
+        "--wait",
+        action="store_true",
+        help="watch each stage's tasks and wait for the buildroot repo before the next stage",
+    )
+    sp.add_argument(
+        "--scratch",
+        action="store_true",
+        help="run scratch builds instead of real Koji builds",
+    )
+    sp.add_argument("-n", "--dry-run", action="store_true")
+    sp.set_defaults(func=sidetag.cmd_koji_build)
+
+    sp = sub.add_parser(
         "sidetag",
         help="build the packages of a chain in one Koji side-tag, stage by stage "
         "(from their pushed dist-git updates)",
@@ -590,6 +612,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--closed", action="store_true", help="with --user: include closed tickets"
     )
     sp.set_defaults(func=reviewstatus.cmd_review_status)
+
+    sp = sub.add_parser(
+        "review-close",
+        help="close approved Bugzilla review tickets as NEXTRELEASE after building in Rawhide",
+    )
+    with_sel(sp)
+    sp.add_argument(
+        "--comment",
+        help="extra text to include in the closing Bugzilla comment",
+    )
+    sp.add_argument("-n", "--dry-run", action="store_true")
+    sp.set_defaults(func=reviewstatus.cmd_review_close)
 
     sp = sub.add_parser("doctor", help="check that the required tools are installed")
     sp.set_defaults(func=doctor.cmd_doctor)
