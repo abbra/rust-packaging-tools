@@ -51,6 +51,23 @@ def request_state(pkg: packages.LocalPackage) -> dict:
     return json.loads(f.read_text()) if f.exists() else {}
 
 
+def dist_git_has(rpm_name: str) -> bool:
+    """Whether src.fedoraproject.org has an rpms/<rpm_name> repository."""
+    try:
+        _get(f"https://src.fedoraproject.org/api/0/rpms/{rpm_name}")
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        return False
+
+
+def posted_srpm_matches(posted_url: str, local_nvr: str) -> bool:
+    """Whether a posted SRPM URL's filename matches local_nvr (without matching -1 against -10)."""
+    filename = posted_url.rsplit("/", 1)[-1]
+    return filename.startswith(f"{local_nvr}.")
+
+
 def repo_requested(pkg: packages.LocalPackage) -> bool:
     """Whether the dist-git repository of this package was requested here: the mark
     'request-repo' leaves, or, for a request filed before marks existed, what dist-git
@@ -62,11 +79,7 @@ def repo_requested(pkg: packages.LocalPackage) -> bool:
     bug = request_state(pkg).get("bug")
     if not bug:
         return False  # no review filed here: a repository of the same name is not ours
-    try:
-        _get(f"https://src.fedoraproject.org/api/0/rpms/{pkg.rpm_name}")
-    except urllib.error.HTTPError as e:
-        if e.code != 404:
-            raise  # a failed lookup is not proof that the repository is missing
+    if not dist_git_has(pkg.rpm_name):
         return False
     mark.write_text(
         json.dumps({"bug": bug, "requested": time.strftime("%Y-%m-%d")}, indent=2) + "\n"
@@ -90,7 +103,9 @@ def copr_review_urls(
     )
     try:
         data = json.loads(_get(f"{COPR_URL}/api_3/package/?{query}"))
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
         return (
             None,
             f"COPR project {project} has no package {rpm_name}; build it with 'copr --wait'",
@@ -113,7 +128,9 @@ def copr_review_urls(
                 f"{COPR_URL}/api_3/build-chroot/?build_id={build['id']}&chrootname={chroot}"
             )
         )
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
         return None, f"COPR build {build['id']} has no chroot {chroot}"
     if bc.get("state") != "succeeded":
         return (
@@ -139,18 +156,30 @@ def copr_review_urls(
     }, None
 
 
-def local_review_problem(pkg: packages.LocalPackage) -> str | None:
+def local_review_problem(
+    pkg: packages.LocalPackage, chroot: str | None = None
+) -> str | None:
     """None if 'review' passed for the current SRPM, else what is wrong."""
-    reports = sorted(
-        (config.CACHE_DIR / "review").glob(
-            f"*/{pkg.crate}/review-{pkg.rpm_name}/review.json"
-        ),
+    base = config.CACHE_DIR / "review"
+    specific = (
+        [base / chroot / pkg.crate / f"review-{pkg.rpm_name}" / "review.json"]
+        if chroot
+        else []
+    )
+    reports = [p for p in specific if p.exists()] or sorted(
+        base.glob(f"*/{pkg.crate}/review-{pkg.rpm_name}/review.json"),
         key=lambda f: f.stat().st_mtime,
     )
     if not reports:
         return "no local fedora-review result; run 'review' first"
+    srpms = sorted(
+        pkg.dir.glob(f"{pkg.rpm_name}-{pkg.version}-*.src.rpm"),
+        key=lambda p: p.stat().st_mtime_ns,
+    )
+    if not srpms:
+        return f"no SRPM for {pkg.version}; run 'srpm' first"
     report = reports[-1]
-    if report.stat().st_mtime < build.srpm_of(pkg).stat().st_mtime:
+    if report.stat().st_mtime < srpms[-1].stat().st_mtime:
         return (
             "the local fedora-review result is older than the SRPM; run 'review' again"
         )
@@ -272,7 +301,7 @@ def cmd_review_request(args) -> None:
     failed = []
     for pkg in pkgs:
         util.info(f"== review request {pkg.rpm_name} {pkg.version}")
-        problem = local_review_problem(pkg)
+        problem = local_review_problem(pkg, args.chroot)
         urls = None
         if not problem:
             urls, problem = copr_review_urls(pkg, args.project, args.chroot)
@@ -284,25 +313,13 @@ def cmd_review_request(args) -> None:
             continue
         state = request_state(pkg)
         title, body = review_request_text(pkg, urls, fas)
-        (pkg.dir / REQUEST_DRAFT).write_text(f"Summary: {title}\n\n{body}")
-        depends = []
-        for d in sorted(deps.get(pkg.crate, ())):
-            bug = request_state(local[d]).get("bug")
-            if bug:
-                depends.append(bug)
-            elif args.file:
-                util.action(
-                    f"{pkg.crate}: depends on {local[d].rpm_name}, which has no review request yet; file that first"
-                )
-        if args.file and len(depends) < len(deps.get(pkg.crate, ())):
-            failed.append(pkg.crate)
-            continue
         if state.get("bug"):
             ticket = reviewstatus.bug_url(state["bug"])
-            if (state.get("spec_url"), state.get("srpm_url")) == (
+            same_urls = (state.get("spec_url"), state.get("srpm_url")) == (
                 urls["spec_url"],
                 urls["srpm_url"],
-            ):
+            )
+            if same_urls and not urls.get("koji_url") and not args.comment:
                 util.info(f"   {ticket} already has these URLs")
                 continue
             comment = f"Spec URL: {urls['spec_url']}\nSRPM URL: {urls['srpm_url']}\n"
@@ -316,9 +333,27 @@ def cmd_review_request(args) -> None:
                     + textwrap.indent(comment, "      ")
                 )
                 continue
-            bz.update_bugs([state["bug"]], bz.build_update(comment=comment))
+            try:
+                bz.update_bugs([state["bug"]], bz.build_update(comment=comment))
+            except Exception as exc:
+                util.action(f"{pkg.crate}: Bugzilla update failed: {exc}")
+                failed.append(pkg.crate)
+                continue
             util.info(f"   posted the new URLs to {ticket}")
         else:
+            (pkg.dir / REQUEST_DRAFT).write_text(f"Summary: {title}\n\n{body}")
+            depends = []
+            for d in sorted(deps.get(pkg.crate, ())):
+                bug = request_state(local[d]).get("bug")
+                if bug:
+                    depends.append(bug)
+                elif args.file:
+                    util.action(
+                        f"{pkg.crate}: depends on {local[d].rpm_name}, which has no review request yet; file that first"
+                    )
+            if args.file and len(depends) < len(deps.get(pkg.crate, ())):
+                failed.append(pkg.crate)
+                continue
             if not args.file:
                 util.info(
                     f"   draft written to {pkg.dir / REQUEST_DRAFT}"
@@ -330,17 +365,22 @@ def cmd_review_request(args) -> None:
                 )
                 util.info(textwrap.indent(f"Summary: {title}\n\n{body}", "      "))
                 continue
-            created = bz.createbug(
-                bz.build_createbug(
-                    product="Fedora",
-                    component="Package Review",
-                    version="rawhide",
-                    summary=title,
-                    description=body,
-                    depends_on=depends or None,
-                    blocks=[FE_NEEDSPONSOR] if args.needs_sponsor else None,
+            try:
+                created = bz.createbug(
+                    bz.build_createbug(
+                        product="Fedora",
+                        component="Package Review",
+                        version="rawhide",
+                        summary=title,
+                        description=body,
+                        depends_on=depends or None,
+                        blocks=[FE_NEEDSPONSOR] if args.needs_sponsor else None,
+                    )
                 )
-            )
+            except Exception as exc:
+                util.action(f"{pkg.crate}: Bugzilla createbug failed: {exc}")
+                failed.append(pkg.crate)
+                continue
             state = {"bug": created.id}
             util.info(f"   filed {reviewstatus.bug_url(created.id)}")
         state.update(spec_url=urls["spec_url"], srpm_url=urls["srpm_url"])

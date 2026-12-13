@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 import collections
+import contextlib
+import io
 import json
-import urllib.error
-import urllib.parse
-import urllib.request
 
 from . import build
 from . import distgit
@@ -29,11 +28,19 @@ class PlanItem:
 
 
 def dist_git_has(rpm_name: str) -> bool:
-    try:
-        reviewrequest._get(f"https://src.fedoraproject.org/api/0/rpms/{rpm_name}")
-        return True
-    except urllib.error.HTTPError:
-        return False
+    return reviewrequest.dist_git_has(rpm_name)
+
+
+def _update_detail(pkg: packages.LocalPackage) -> str:
+    upd = pkg.dir / distgit.UPDATE_STATE
+    if not upd.exists():
+        return ""
+    st = json.loads(upd.read_text())
+    if st.get("version") != pkg.version:
+        return ""
+    if st.get("pushed"):
+        return f"; pushed: {st['pr_url']}" if st.get("pr_url") else "; pushed"
+    return f"; prepared on {st['branch']} in {st['checkout']} ('dist-git --push')"
 
 
 def review_plan(
@@ -78,17 +85,7 @@ def review_plan(
                         f"to its dist-git with {pkg.version}",
                         [],
                     )
-                    upd = pkg.dir / distgit.UPDATE_STATE
-                    if (
-                        upd.exists()
-                        and (st := json.loads(upd.read_text())).get("version")
-                        == pkg.version
-                    ):
-                        item.detail += (
-                            f"; pushed: {st.get('pr_url')}"
-                            if st.get("pushed")
-                            else f"; prepared on {st['branch']} in {st['checkout']} ('dist-git --push')"
-                        )
+                    item.detail += _update_detail(pkg)
             elif pkg.targets is not None:
                 item = PlanItem(
                     pkg,
@@ -98,26 +95,28 @@ def review_plan(
                     "Rawhide has the crate, so there is nothing to review",
                     [],
                 )
-            elif dist_git_has(pkg.rpm_name) and reviewrequest.repo_requested(pkg):
-                # the repository our approved review created: no adoption, no PR
-                item = PlanItem(
-                    pkg,
-                    "update",
-                    "",
-                    f"the repository requested for {pkg.rpm_name} is there: 'dist-git {pkg.crate}'"
-                    " clones it and commits the packaging there",
-                    [],
-                )
             elif dist_git_has(pkg.rpm_name):
-                item = PlanItem(
-                    pkg,
-                    "update",
-                    "",
-                    f"Fedora has {pkg.rpm_name} (Rawhide: {have}): adopt its "
-                    f"packaging ('adopt {pkg.crate}'), then a pull request to its dist-git "
-                    "instead of a review",
-                    [],
-                )
+                if reviewrequest.repo_requested(pkg):
+                    # the repository our approved review created: no adoption, no PR
+                    item = PlanItem(
+                        pkg,
+                        "update",
+                        "",
+                        f"the repository requested for {pkg.rpm_name} is there: 'dist-git {pkg.crate}'"
+                        " clones it and commits the packaging there"
+                        + _update_detail(pkg),
+                        [],
+                    )
+                else:
+                    item = PlanItem(
+                        pkg,
+                        "update",
+                        "",
+                        f"Fedora has {pkg.rpm_name} (Rawhide: {have}): adopt its "
+                        f"packaging ('adopt {pkg.crate}'), then a pull request to its dist-git "
+                        "instead of a review",
+                        [],
+                    )
             else:
                 item = PlanItem(pkg, "review", "", "", [])
                 bug = reviewrequest.request_state(pkg).get("bug")
@@ -125,10 +124,12 @@ def review_plan(
                     item.state, item.detail = "filed", reviewstatus.bug_url(bug)
                 else:
                     try:
-                        build.srpm_of(pkg)
-                        problem = reviewrequest.local_review_problem(pkg)
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            build.srpm_of(pkg)
                     except SystemExit:
                         problem = "no SRPM of the current version; run 'srpm'"
+                    else:
+                        problem = reviewrequest.local_review_problem(pkg)
                     if not problem and project:
                         problem = reviewrequest.copr_review_urls(pkg, project, chroot)[
                             1

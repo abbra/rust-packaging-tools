@@ -9,7 +9,6 @@ import textwrap
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 
 from . import build
 from . import config
@@ -53,19 +52,37 @@ def bz_rest(path: str) -> dict:
     )
 
 
+def bz_search(params: dict) -> list[dict]:
+    """Paginated Bugzilla /rest/bug search (Bugzilla caps pages at 20 bugs)."""
+    bugs: list[dict] = []
+    while True:
+        q = urllib.parse.urlencode(
+            {**params, "limit": 20, "offset": len(bugs)}, doseq=True
+        )
+        data = bz_rest(f"bug?{q}")
+        page = data.get("bugs") or []
+        bugs += page
+        total = data.get("total_matches")
+        if not page or len(page) < 20 or (total is not None and len(bugs) >= total):
+            break
+    return bugs
+
+
 def find_review_bug(rpm_name: str) -> dict | None:
     """The open or newest review ticket of a package, searched by summary."""
     title = f"Review Request: {rpm_name} - "
-    query = urllib.parse.urlencode(
-        {
-            "product": "Fedora",
-            "component": "Package Review",
-            "summary": title,
-            "include_fields": BUG_FIELDS,
-        }
-    )
     bugs = [
-        b for b in bz_rest(f"bug?{query}")["bugs"] if b["summary"].startswith(title)
+        b
+        for b in bz_search(
+            {
+                "product": "Fedora",
+                "component": "Package Review",
+                "summary": title,
+                "include_fields": BUG_FIELDS,
+                "order": "bug_id DESC",
+            }
+        )
+        if b["summary"].startswith(title)
     ]
     bugs.sort(key=lambda b: (b["status"] != "CLOSED", b["id"]))
     return bugs[-1] if bugs else None
@@ -155,12 +172,24 @@ def review_ticket_report(
         util.info(f"   whiteboard: {bug['whiteboard']}")
     if reviewrequest.FE_NEEDSPONSOR in bug.get("blocks", []):
         util.info("   blocks FE-NEEDSPONSOR (a sponsor is needed)")
-    for dep in bug.get("depends_on", []):
-        d = bz_rest(f"bug/{dep}?include_fields=id,summary,status,resolution,flags")[
-            "bugs"
-        ]
-        if d:
-            d = d[0]
+    dep_ids = bug.get("depends_on", [])
+    if dep_ids:
+        try:
+            dep_bugs = bz_rest(
+                f"bug?id={','.join(map(str, dep_ids))}&include_fields=id,summary,status,resolution,flags"
+            ).get("bugs", [])
+        except urllib.error.HTTPError:
+            dep_bugs = []
+            for dep in dep_ids:
+                try:
+                    dep_bugs += bz_rest(
+                        f"bug/{dep}?include_fields=id,summary,status,resolution,flags"
+                    ).get("bugs", [])
+                except urllib.error.HTTPError:
+                    util.info(
+                        f"   depends on {util.link(bug_url(dep), str(dep))}: (restricted or unavailable)"
+                    )
+        for d in dep_bugs:
             dflag, _ = review_flag(d)
             util.info(
                 f"   depends on {util.link(bug_url(d['id']), str(d['id']))}: {d['summary'][:60]} "
@@ -201,7 +230,8 @@ def review_ticket_report(
     # the review is over once approved (RELEASE_PENDING: the dist-git repository
     # exists) or closed; its comments are usually the review itself
     finished = flag == "+" or bug["status"] in ("RELEASE_PENDING", "CLOSED")
-    shown = [c for c in unanswered[-show:] if not finished or c["count"] >= seen]
+    recent = unanswered[-show:] if show > 0 else []
+    shown = [c for c in recent if not finished or c["count"] >= seen]
     # an approved review's comments are the review itself; its Notes are the
     # reviewer's follow-up wishes, so show them instead of hiding the thread
     notes = review_notes(comments, submitter, bug["id"]) if finished else []
@@ -246,7 +276,9 @@ def review_ticket_report(
         local_nvr = (
             f"{rpm_name}-{reviewrequest.spec_query(pkg.spec, '%{version}-%{release}')}"
         )
-        outdated = bool(posted) and local_nvr not in posted[-1]
+        outdated = bool(posted) and not reviewrequest.posted_srpm_matches(
+            posted[-1], local_nvr
+        )
         if outdated:
             util.info(
                 f"   the last posted SRPM is {posted[-1].rsplit('/', 1)[-1]}, the local package is {local_nvr}"
@@ -292,19 +324,17 @@ def review_ticket_report(
             )
         if bug["status"] == "RELEASE_PENDING":
             return f"approved, repository created: {put}"
-        try:
-            reviewrequest._get(f"https://src.fedoraproject.org/api/0/rpms/{rpm_name}")
+        if reviewrequest.dist_git_has(rpm_name):
             return f"approved, repository exists: {put}"
-        except urllib.error.HTTPError:
-            if pkg and (pkg.dir / reviewrequest.REPO_REQUEST).exists():
-                return (
-                    "the repository request is pending: 'dist-git' clones and fills it as soon as the"
-                    " scm-request ticket is closed"
-                )
+        if pkg and (pkg.dir / reviewrequest.REPO_REQUEST).exists():
             return (
-                f"approved: request the dist-git repository: 'request-repo {crate or rpm_name}'"
-                " (needs a Forgejo token: 'fedpkg set-forgejo-token')"
+                "the repository request is pending: 'dist-git' clones and fills it as soon as the"
+                " scm-request ticket is closed"
             )
+        return (
+            f"approved: request the dist-git repository: 'request-repo {crate or rpm_name}'"
+            " (needs a Forgejo token: 'fedpkg set-forgejo-token')"
+        )
     if "NotReady" in (bug.get("whiteboard") or ""):
         return (
             "marked NotReady: address the issues, post new URLs, clear the whiteboard"
@@ -422,16 +452,7 @@ def user_review_bugs(user: str, include_closed: bool) -> list[dict]:
     }
     if not include_closed:
         params.update(f1="bug_status", o1="notequals", v1="CLOSED")
-    bugs = []
-    while True:
-        # Bugzilla returns at most 20 bugs per request, whatever limit asks for,
-        # and rejects an offset without a limit
-        data = bz_rest(
-            f"bug?{urllib.parse.urlencode({**params, 'limit': 20, 'offset': len(bugs)})}"
-        )
-        bugs += data["bugs"]
-        if not data["bugs"] or len(bugs) >= data.get("total_matches", 0):
-            break
+    bugs = bz_search(params)
     return [
         b
         for b in bugs
