@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import collections
 import os
 import re
+import shlex
 import time
 
 from . import config
@@ -55,6 +56,8 @@ def chroot_metalinks(chroot: str) -> list[str]:
             else [f"fedora-{rel}", f"updates-released-f{rel}"]
         )
     if dist == "rhel+epel":
+        if not rel.isdigit():
+            util.die(f"do not know the crate repositories of chroot {chroot}")
         return [f"epel-z-{rel}" if int(rel) >= 10 else f"epel-{rel}"]
     if dist in ("epel", "centos-stream+epel", "almalinux+epel", "rocky+epel"):
         return [f"epel-{rel}"]
@@ -94,16 +97,17 @@ def fedora_index(refresh: bool = False, chroot: str | None = None) -> FedoraInde
         ]
         where = f"{chroot_release(chroot)} repositories ({', '.join(chroot_metalinks(chroot))})"
     else:
-        extra = os.environ.get("RUST_DEPS_DNF_ARGS", "").split()
+        extra = shlex.split(os.environ.get("RUST_DEPS_DNF_ARGS", ""))
         tag = re.sub(r"[^A-Za-z0-9_.=-]", "_", "_".join(extra)) or "system"
         where = "Fedora repositories"
     cache = config.CACHE_DIR / f"fedora-crates-{tag}.txt"
     if refresh or not cache.exists() or time.time() - cache.stat().st_mtime > 86400:
         util.info(f"Querying {where} for packaged crates (cached for 24h)…")
-        res = util.run(
-            ["dnf", "-q", "repoquery", *extra, "--provides", "rust-*-devel"],
-            capture_output=True,
-        )
+        cmd = ["dnf", "-q", "repoquery", *extra]
+        if refresh:
+            cmd.append("--refresh")
+        cmd.extend(["--provides", "rust-*-devel"])
+        res = util.run(cmd, capture_output=True)
         if res.returncode != 0:
             util.die(f"dnf repoquery failed:\n{res.stderr}")
         lines = sorted(
@@ -113,8 +117,7 @@ def fedora_index(refresh: bool = False, chroot: str | None = None) -> FedoraInde
                 if ln.startswith("crate(") and " = " in ln
             }
         )
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text("\n".join(lines) + "\n")
+        util.atomic_write_text(cache, "\n".join(lines) + "\n")
     crates: dict[str, dict[str, set[str]]] = collections.defaultdict(
         lambda: collections.defaultdict(set)
     )
