@@ -31,7 +31,7 @@ def expected_review_issue(issue: dict, pkg: packages.LocalPackage | None) -> str
     if issue.get("name") == "CheckFileDuplicates":
         dups = re.findall(r"File listed twice: (\S+)", note)
         if pkg:
-            instdir = f"/usr/share/cargo/registry/{pkg.crate}-{pkg.version}/"
+            instdir = f"/usr/share/cargo/registry/{pkg.crate}-{pkg.crate_version}/"
         else:
             m = re.match(r"/usr/share/cargo/registry/[^/]+/", dups[0]) if dups else None
             instdir = m.group(0) if m else "\0"
@@ -50,11 +50,21 @@ def review_one(
     closure: set[str],
     local: dict,
 ) -> bool:
+    if not pkg.version or not pkg.spec.exists():
+        util.action(f"{pkg.crate}: no spec yet; run 'regen {pkg.crate}' first")
+        return False
+    srpms = sorted(
+        pkg.dir.glob(f"{pkg.rpm_name}-{pkg.version}-*.src.rpm"),
+        key=lambda p: p.stat().st_mtime_ns,
+    )
+    if not srpms:
+        util.action(f"{pkg.crate}: no SRPM for {pkg.version}; run 'srpm {pkg.crate}' first")
+        return False
     work = config.CACHE_DIR / "review" / chroot / pkg.crate
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     shutil.copy2(pkg.spec, work)
-    shutil.copy2(build.srpm_of(pkg), work)
+    shutil.copy2(srpms[-1], work)
     cmd = [
         "fedora-review",
         "-n",
@@ -69,7 +79,10 @@ def review_one(
         depdir = work / "deps"
         depdir.mkdir()
         for d in sorted(closure):
-            built = sorted(results.glob(f"{local[d].rpm_name}-{local[d].version}-*"))
+            built = sorted(
+                results.glob(f"{local[d].rpm_name}-{local[d].version}-*"),
+                key=lambda p: p.stat().st_mtime_ns,
+            )
             rpms = [
                 r
                 for r in (built[-1].glob("*.rpm") if built else [])
@@ -155,6 +168,9 @@ def cmd_review(args) -> None:
     )
     failed = []
     for pkg in pkgs:
+        if not pkg.builds_in(args.chroot):
+            util.info(f"== review {pkg.crate}: skipped in {args.chroot} ({pkg.scope})")
+            continue
         closure, todo = set(), list(deps.get(pkg.crate, ()))
         while todo:
             d = todo.pop()
