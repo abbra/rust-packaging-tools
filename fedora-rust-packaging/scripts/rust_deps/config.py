@@ -8,7 +8,7 @@ import re
 
 ROOT_ENV = "RUST_DEPS_ROOT"
 CACHE_DIR = (
-    Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
     / "rust-packaging-tools"
 )
 SELF = (

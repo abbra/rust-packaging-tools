@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import NoReturn
 import os
 import re
 import subprocess
 import sys
+import tempfile
+import tomllib
 
 
 def info(msg: str) -> None:
@@ -46,13 +50,44 @@ def action(msg: str) -> None:
     print(f"ACTION NEEDED: {msg}", file=sys.stderr, flush=True)
 
 
-def die(msg: str) -> None:
+def die(msg: str) -> NoReturn:
     print(f"ERROR: {msg}", file=sys.stderr, flush=True)
     sys.exit(1)
 
 
+def load_toml(path: Path) -> dict:
+    """Parse a TOML file, dying with the path on syntax errors."""
+    try:
+        return tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as exc:
+        die(f"{path}: invalid TOML: {exc}")
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write bytes via a sibling temp file so interrupted writes never corrupt path."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, check=False, text=True, **kw)
+    try:
+        return subprocess.run(cmd, check=False, text=True, **kw)
+    except FileNotFoundError:
+        die(f"{cmd[0]}: command not found (run 'rust-deps doctor' to check prerequisites)")
 
 
 # toolbox marks its containers with this file; inside one, running podman shares
