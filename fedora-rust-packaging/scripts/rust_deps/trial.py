@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import os
 import re
+import shlex
 import subprocess
 import tomllib
 
@@ -20,7 +21,7 @@ TRIAL_OFFLINE = True  # run tests without network, like mock; see 'trial --onlin
 
 
 def test_config(pkg: packages.LocalPackage) -> dict:
-    return tomllib.loads(pkg.config_file.read_text()).get("tests", {})
+    return util.load_toml(pkg.config_file).get("tests", {})
 
 
 # rust2rpm writes each [tests] skip filter unquoted into a %cargo_test line of
@@ -54,7 +55,7 @@ def unsafe_skips_message(crate: str, names: list[str]) -> str:
 
 
 def feature_args(pkg: packages.LocalPackage) -> list[str]:
-    f = tomllib.loads(pkg.config_file.read_text()).get("features", {})
+    f = util.load_toml(pkg.config_file).get("features", {})
     args = []
     if f.get("enable-all"):
         args.append("--all-features")
@@ -89,7 +90,7 @@ def spec_invocations(pkg: packages.LocalPackage) -> list[tuple[str, list[str]]]:
     skip, exact = cfg.get("skip", []), cfg.get("skip-exact", False)
     out = []
     for t in runs:
-        s = skip.get(t, []) if isinstance(skip, dict) else skip_names(skip)
+        s = skip_names(skip.get(t, [])) if isinstance(skip, dict) else skip_names(skip)
         e = exact if isinstance(exact, bool) else exact.get(t, False)
         harness = (["--exact"] if e and s else []) + [
             a for x in s for a in ("--skip", x)
@@ -129,15 +130,23 @@ def crate_targets(src: Path) -> dict[str, str]:
 
 
 def _cargo_test(
-    src: Path, args: list[str], log: Path, build_only: bool = False
+    src: Path,
+    args: list[str],
+    log: Path,
+    build_only: bool = False,
+    *,
+    timeout: int | None = None,
+    offline: bool | None = None,
 ) -> tuple[int, str]:
+    eff_timeout = TRIAL_TIMEOUT if timeout is None else timeout
+    eff_offline = TRIAL_OFFLINE if offline is None else offline
     env = dict(
         os.environ,
         CARGO_TARGET_DIR=str(config.CACHE_DIR / "target"),
         CARGO_TERM_COLOR="never",
     )
     cmd = ["cargo", "build"] if build_only else ["cargo", "test", "--no-fail-fast"]
-    if TRIAL_OFFLINE:
+    if eff_offline:
         # mock builds have no network: run without it (dependencies were
         # fetched beforehand), so tests that need the network fail here too.
         # mock does bring the loopback interface up, so do the same: tests
@@ -145,19 +154,24 @@ def _cargo_test(
         cmd = [*OFFLINE_PREFIX, *cmd, "--offline"]
     try:
         res = util.run(
-            [*cmd, *args], cwd=src, env=env, capture_output=True, timeout=TRIAL_TIMEOUT
+            [*cmd, *args], cwd=src, env=env, capture_output=True, timeout=eff_timeout
         )
         rc, out = res.returncode, res.stdout + res.stderr
     except subprocess.TimeoutExpired as exc:
         rc = 124
-        out = (
+        stdout = (
             (exc.stdout or b"").decode(errors="replace")
             if isinstance(exc.stdout, bytes)
             else (exc.stdout or "")
         )
-        out += f"\nerror: TIMEOUT after {TRIAL_TIMEOUT}s\n"
+        stderr = (
+            (exc.stderr or b"").decode(errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
+        out = stdout + stderr + f"\nerror: TIMEOUT after {eff_timeout}s\n"
     with log.open("a") as f:
-        f.write(f"\n$ {' '.join(cmd + args)}\n{out}")
+        f.write(f"\n$ {shlex.join(cmd + args)}\n{out}")
     return rc, out
 
 
@@ -175,25 +189,30 @@ def trial(
     discover: bool,
     apply: bool = False,
     log_name: str | None = None,
+    *,
+    timeout: int | None = None,
+    offline: bool | None = None,
 ) -> bool:
     """Build and test the patched crate with cargo (dependencies from crates.io).
 
     Without discover, run exactly the %cargo_test invocations of the spec.  With
     discover, try every test target and suggest a [tests] table.
     """
+    eff_timeout = TRIAL_TIMEOUT if timeout is None else timeout
+    eff_offline = TRIAL_OFFLINE if offline is None else offline
+    packages.require_spec(pkg)
     if not discover and (bad := unsafe_skips(test_config(pkg))):
         # cargo would take them as they are, but %check fails on them
         util.info(f"== trial {pkg.crate} {pkg.version}")
         util.action(unsafe_skips_message(pkg.crate, bad))
         return False
     src = archives.extract_patched(pkg, config.CACHE_DIR / "trial")
-    if TRIAL_OFFLINE:
-        (src / "Cargo.lock").unlink(missing_ok=True)
+    (src / "Cargo.lock").unlink(missing_ok=True)
+    if eff_offline:
         res = util.run(["cargo", "fetch"], cwd=src, capture_output=True)
         if res.returncode:
-            util.die(f"{pkg.crate}: cargo fetch failed:\n{res.stderr}")
-    else:
-        (src / "Cargo.lock").unlink(missing_ok=True)
+            util.warn(f"{pkg.crate}: cargo fetch failed:\n{res.stderr}")
+            return False
     log = config.CACHE_DIR / "trial" / (log_name or f"{pkg.crate}.log")
     log.write_text("")
     fargs = feature_args(pkg)
@@ -208,7 +227,14 @@ def trial(
             invocations = [("build", [])]
         ok = True
         for label, args in invocations:
-            rc, out = _cargo_test(src, fargs + args, log, build_only=build_only)
+            rc, out = _cargo_test(
+                src,
+                fargs + args,
+                log,
+                build_only=build_only,
+                timeout=eff_timeout,
+                offline=eff_offline,
+            )
             status = "ok" if rc == 0 else "FAILED"
             ok &= rc == 0
             util.info(f"   {label:24} {status:7} {_summarize(out)}")
@@ -249,6 +275,8 @@ def trial(
         src,
         fargs + ["--no-run", *(["--lib"] if "lib" in targets else []), "--tests"],
         log,
+        timeout=eff_timeout,
+        offline=eff_offline,
     )
     broken, errors = {}, []
     for ln in out.splitlines():
@@ -264,14 +292,20 @@ def trial(
         elif ln.startswith("error"):
             errors.append(ln)
     if "lib" not in broken and re.search(r"could not compile `[^`]+` \(lib\)", out):
-        util.die(
+        util.warn(
             f"{pkg.crate}: the library itself does not build; fix the Cargo.toml edits first (see {log})"
         )
+        return False
     # 2. run the rest target by target
     failing: dict[str, list[str]] = {}
     results = {}
-    for t in [t for t in targets if t not in broken] + ["doc"]:
-        rc, out = _cargo_test(src, fargs + target_args(t), log)
+    run_list = [t for t in targets if t not in broken] + (
+        ["doc"] if "lib" in targets and "lib" not in broken else []
+    )
+    for t in run_list:
+        rc, out = _cargo_test(
+            src, fargs + target_args(t), log, timeout=eff_timeout, offline=eff_offline
+        )
         results[t] = (rc, _summarize(out))
         passed = sum(
             int(m) for m in re.findall(r"test result: \w+\. (\d+) passed", out)
@@ -284,7 +318,7 @@ def trial(
                 else []
             )
             if rc == 124:
-                results[t] = (rc, f"timed out after {TRIAL_TIMEOUT}s")
+                results[t] = (rc, f"timed out after {eff_timeout}s")
     for t in targets:
         if t in broken:
             util.info(f"   {t:24} BROKEN  {broken[t]}")
@@ -304,7 +338,7 @@ def trial(
 
     # suggestion: drop broken targets; skip a few failing tests, drop the rest
     run_targets, skip, comments = [], {}, []
-    for t in list(targets) + ["doc"]:
+    for t in list(targets) + (["doc"] if "lib" in targets and "lib" not in broken else []):
         if t in broken:
             comments.append(f"TODO: explain why {t} is disabled: {broken[t]}")
             continue
@@ -340,9 +374,11 @@ def trial(
         )
         # separate log, so the discovery log that explains the failures survives
         return regen.regen(pkg, pkg.version) and trial(
-            packages.local_packages(pkg.dir.parent)[pkg.crate],
+            packages.reload_package(pkg.dir) or pkg,
             discover=False,
             log_name=f"{pkg.crate}.recheck.log",
+            timeout=eff_timeout,
+            offline=eff_offline,
         )
     return True
 
@@ -376,22 +412,28 @@ def render_tests_table(table: dict) -> str:
 
 
 def write_tests_table(pkg: packages.LocalPackage, table: dict) -> None:
-    """Replace the [tests] table of rust2rpm.toml; the rest stays as it is."""
+    """Replace the [tests] table (and any [tests.*] subtables) of rust2rpm.toml."""
     text = pkg.config_file.read_text()
-    text = re.sub(r"(?ms)^\[tests\]\n.*?(?=^\[|\Z)", "", text).rstrip("\n") + "\n"
+    text = (
+        re.sub(r"(?ms)^\[tests(?:\.[^\]]+)?\][^\n]*\n.*?(?=^\[(?!tests\.)|\Z)", "", text)
+        .rstrip("\n")
+        + "\n"
+    )
     text += "\n" + render_tests_table(table)
     pkg.config_file.write_text(text)
 
 
 def cmd_trial(args) -> None:
-    global TRIAL_TIMEOUT
-    TRIAL_TIMEOUT = args.timeout
-    global TRIAL_OFFLINE
-    TRIAL_OFFLINE = not args.online
     failed = [
         p.crate
         for p in packages.select(args.root, args.crates, args.all)
-        if not trial(p, discover=args.discover, apply=args.apply)
+        if not trial(
+            p,
+            discover=args.discover,
+            apply=args.apply,
+            timeout=args.timeout,
+            offline=not args.online,
+        )
     ]
     if failed:
         util.die(f"trial failed for: {', '.join(failed)}")
