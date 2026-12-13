@@ -190,6 +190,13 @@ _ACTIONS = [
         "Where each review ticket stands, new comments, and the next step.",
     ),
     TuiAction(
+        "review-close",
+        "Close review ticket (NEXTRELEASE)",
+        "review-close",
+        "Close the approved Bugzilla review ticket as NEXTRELEASE once built in Rawhide.",
+        inputs=("comment", "dry_run"),
+    ),
+    TuiAction(
         "request-repo",
         "Request the dist-git repository",
         "request-repo",
@@ -211,6 +218,25 @@ _ACTIONS = [
         "checkout. For a repository your review request created: clone it and "
         "commit the packaging on rawhide.",
         inputs=("dir", "dry_run"),
+    ),
+    TuiAction(
+        "dist-git-push",
+        "Push packaging to dist-git",
+        "dist-git",
+        "Upload lookaside sources and push the prepared commit to dist-git "
+        "(origin for a newly requested repo, or your fork for an update).",
+        flags=("push",),
+        inputs=("dry_run",),
+    ),
+    TuiAction(
+        "koji-build",
+        "Build in Koji (fedpkg build)",
+        "koji-build",
+        "Build pushed dist-git packages in Koji stage by stage via 'fedpkg build', "
+        "waiting for each stage to enter the buildroot.",
+        preset=("wait",),
+        inputs=("target", "wait", "scratch", "dry_run"),
+        labels={"target": "Koji target (empty: branch default)"},
     ),
     TuiAction(
         "status",
@@ -289,6 +315,8 @@ STAGE_ACTIONS = {
     "filed": ["review-status", "request-repo", "copr", "copr-status", "update"],
     "requested": [
         "dist-git",
+        "dist-git-push",
+        "koji-build",
         "sidetag",
         "packit",
         "request-repo",
@@ -299,6 +327,8 @@ STAGE_ACTIONS = {
     ],
     "adopted": [
         "dist-git",
+        "dist-git-push",
+        "koji-build",
         "sidetag",
         "packit",
         "adopt",
@@ -306,6 +336,26 @@ STAGE_ACTIONS = {
         "copr-status",
         "status",
         "update",
+    ],
+    "dist-git-prepared": [
+        "dist-git-push",
+        "dist-git",
+        "review-status",
+        "copr-status",
+    ],
+    "koji": [
+        "koji-build",
+        "sidetag",
+        "packit",
+        "review-close",
+        "review-status",
+        "dist-git",
+    ],
+    "close-review": [
+        "review-close",
+        "review-status",
+        "koji-build",
+        "sidetag",
     ],
     "targets": ["copr", "copr-status", "check-targets", "tmt", "status", "update"],
 }
