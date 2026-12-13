@@ -311,9 +311,12 @@ def review_ticket_report(
     if flag == "+" or bug["status"] == "RELEASE_PENDING":
         # RELEASE_PENDING is set by the script that creates the dist-git repository
         if nvr := reviewrequest.koji_latest_build(rpm_name):
+            close_hint = (
+                f"'review-close {crate}'" if crate else "close the ticket as NEXTRELEASE"
+            )
             return (
-                f"built in Koji as {nvr} ; close the ticket as NEXTRELEASE "
-                "(a Bodhi update that names it closes it when it reaches stable)"
+                f"built in Koji as {nvr} ; close the ticket as NEXTRELEASE ({close_hint}; "
+                "for branched releases a Bodhi update closes it when it reaches stable)"
             )
         if pkg and reviewrequest.repo_requested(pkg):
             # a repository our request created is empty: 'dist-git' imports into it
@@ -507,6 +510,96 @@ def review_status_user(user: str, include_closed: bool, show: int) -> None:
         util.info(
             f" {'*' if fresh else ' '} {util.ljust_visible(ref, w1)}  {name.ljust(w2)}  {nxt}"
         )
+
+
+def _plain_link(text: str) -> str:
+    """Strip any OSC 8 terminal hyperlink escapes so Bugzilla comments stay plain text."""
+    return re.sub(r"\033\]8;;[^\033]*\033\\", "", text)
+
+
+def close_review_one(
+    pkg: packages.LocalPackage, bz, comment: str | None, dry_run: bool
+) -> bool:
+    """Close an approved Package Review ticket as CLOSED/NEXTRELEASE once built in Koji."""
+    state = reviewrequest.request_state(pkg)
+    bug_id = state.get("bug")
+    if not bug_id:
+        found = find_review_bug(pkg.rpm_name)
+        if not found:
+            util.action(
+                f"{pkg.crate}: no review ticket found for {pkg.rpm_name}"
+            )
+            return False
+        bug_id = found["id"]
+        util.info(f"   using review ticket #{bug_id}: {found['summary']}")
+    bug = bz_rest(f"bug/{bug_id}?include_fields={BUG_FIELDS}")["bugs"][0]
+    if not bug["summary"].startswith(f"Review Request: {pkg.rpm_name} -"):
+        util.action(
+            f"{pkg.crate}: ticket {bug['id']} reviews '{bug['summary']}', not {pkg.rpm_name}"
+        )
+        return False
+    if bug["status"] == "CLOSED":
+        util.info(
+            f"   {bug_url(bug['id'])} is already CLOSED {bug['resolution'] or ''}"
+        )
+        if not dry_run:
+            state.update(
+                bug=bug["id"], closed=True, resolution=bug.get("resolution") or "NEXTRELEASE"
+            )
+            (pkg.dir / reviewrequest.REQUEST_STATE).write_text(
+                json.dumps(state, indent=2) + "\n"
+            )
+        return True
+    flag, _ = review_flag(bug)
+    if flag != "+" and bug["status"] != "RELEASE_PENDING":
+        util.action(
+            f"{pkg.crate}: ticket {bug['id']} is not approved "
+            f"(status {bug['status']}, fedora-review{flag or ' not set'}); not closing"
+        )
+        return False
+    built = reviewrequest.koji_latest_build(pkg.rpm_name)
+    if not built:
+        util.action(
+            f"{pkg.crate}: no completed Koji build of {pkg.rpm_name} yet; "
+            f"run 'koji-build {pkg.crate} --wait' first"
+        )
+        return False
+    plain = _plain_link(built)
+    body = f"Built in Rawhide: {plain}"
+    if comment:
+        body += f"\n\n{comment}"
+    if dry_run:
+        util.info(
+            f"   would close {bug_url(bug['id'])} as CLOSED NEXTRELEASE:\n"
+            + textwrap.indent(body, "      ")
+        )
+        return True
+    try:
+        bz.update_bugs(
+            [bug["id"]],
+            bz.build_update(status="CLOSED", resolution="NEXTRELEASE", comment=body),
+        )
+    except Exception as exc:
+        util.action(f"{pkg.crate}: failed to close ticket {bug['id']}: {exc}")
+        return False
+    state.update(bug=bug["id"], closed=True, resolution="NEXTRELEASE")
+    (pkg.dir / reviewrequest.REQUEST_STATE).write_text(
+        json.dumps(state, indent=2) + "\n"
+    )
+    util.info(f"   closed {bug_url(bug['id'])} as CLOSED NEXTRELEASE ({built})")
+    return True
+
+
+def cmd_review_close(args) -> None:
+    pkgs = packages.select(args.root, args.crates, args.all)
+    bz = None if args.dry_run else reviewrequest.bugzilla_client()
+    failed = []
+    for pkg in pkgs:
+        util.info(f"== close review {pkg.rpm_name} {pkg.version}")
+        if not close_review_one(pkg, bz, args.comment, args.dry_run):
+            failed.append(pkg.crate)
+    if failed:
+        util.die(f"review-close failed for: {', '.join(failed)}")
 
 
 def cmd_review_status(args) -> None:
