@@ -44,15 +44,15 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --claude)    targets+=("$HOME/.claude/skills"); shift ;;
         --agents)    targets+=("$HOME/.agents/skills"); shift ;;
-        --project)   [[ $# -ge 2 ]] || die "--project needs a directory"
-                     targets+=("$(realpath -m "$2")/.claude/skills"); shift 2 ;;
-        --dest)      [[ $# -ge 2 ]] || die "--dest needs a directory"
-                     targets+=("$(realpath -m "$2")"); shift 2 ;;
+        --project)   [[ $# -ge 2 && -n "$2" ]] || die "--project needs a directory"
+                     targets+=("$(realpath -m -- "$2")/.claude/skills"); shift 2 ;;
+        --dest)      [[ $# -ge 2 && -n "$2" ]] || die "--dest needs a directory"
+                     targets+=("$(realpath -m -- "$2")"); shift 2 ;;
         --link)      link=1; shift ;;
-        --bin)       [[ $# -ge 2 ]] || die "--bin needs a directory"
-                     bin=$(realpath -m "$2"); shift 2 ;;
-        --zip)       [[ $# -ge 2 ]] || die "--zip needs a file name"
-                     zip=$(realpath -m "$2"); shift 2 ;;
+        --bin)       [[ $# -ge 2 && -n "$2" ]] || die "--bin needs a directory"
+                     bin=$(realpath -m -- "$2"); shift 2 ;;
+        --zip)       [[ $# -ge 2 && -n "$2" ]] || die "--zip needs a file name"
+                     zip=$(realpath -m -- "$2"); shift 2 ;;
         --uninstall) uninstall=1; shift ;;
         -h|--help)   usage ;;
         *)           die "unknown argument: $1 (see --help)" ;;
@@ -65,7 +65,12 @@ fi
 is_ours() {  # is $1 an installed copy/link of this skill?
     # a live copy or link must carry this skill's SKILL.md; only a dangling
     # link, which is what --link leaves when the checkout moves, counts as ours
-    [[ -L "$1" && ! -e "$1/SKILL.md" ]] || grep -qs "^name: $NAME\$" "$1/SKILL.md"
+    [[ -L "$1" && ! -e "$1" ]] || grep -qs "^name: $NAME\$" "$1/SKILL.md"
+}
+
+SRC_REAL=$(realpath -m -- "$SRC")
+not_src() {
+    [[ "$(realpath -m -- "$1")" != "$SRC_REAL" ]] || die "refusing to modify source tree $SRC"
 }
 
 # ── uninstall ────────────────────────────────────────────────────────────────
@@ -73,6 +78,7 @@ if [[ $uninstall == 1 ]]; then
     for t in ${targets[@]+"${targets[@]}"}; do
         dest="$t/$NAME"
         if [[ -e "$dest" || -L "$dest" ]]; then
+            not_src "$dest"
             is_ours "$dest" || die "$dest is not this skill; not removing it"
             rm -rf "$dest"
             echo "removed $dest"
@@ -99,6 +105,7 @@ chmod +x "$SRC/scripts/rust-deps"
 first=""
 for t in ${targets[@]+"${targets[@]}"}; do
     dest="$t/$NAME"
+    not_src "$dest"
     mkdir -p "$t"
     if [[ -e "$dest" || -L "$dest" ]]; then
         is_ours "$dest" || die "$dest exists and is not this skill; not replacing it"
@@ -126,6 +133,7 @@ if [[ -n "$zip" ]]; then
     if [[ -e "$zip" ]] && ! python3 -c 'import sys, zipfile; sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "$zip"; then
         die "$zip exists and not a zip archive; not overwriting it"
     fi
+    mkdir -p "$(dirname "$zip")"
     (cd "$HERE" && python3 -m zipfile -c "$zip" "$NAME")
     echo "packed    $zip"
 fi
