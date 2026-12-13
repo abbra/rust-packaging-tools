@@ -13,25 +13,34 @@ from . import util
 
 def read_crate_member(crate_file: Path, member: str) -> str | None:
     with tarfile.open(crate_file) as tf:
-        top = tf.getnames()[0].split("/")[0]
+        names = tf.getnames()
+        if not names:
+            return None
+        first = names[0].removeprefix("./")
+        top = first.split("/")[0]
+        prefix = "./" if names[0].startswith("./") else ""
         try:
-            f = tf.extractfile(f"{top}/{member}")
+            f = tf.extractfile(f"{prefix}{top}/{member}")
         except KeyError:
             return None
-        return f.read().decode() if f else None
+        return f.read().decode("utf-8", errors="replace") if f else None
 
 
 def crate_members(crate_file: Path) -> list[str]:
     with tarfile.open(crate_file) as tf:
-        return [n.split("/", 1)[1] for n in tf.getnames() if "/" in n]
+        out = []
+        for n in tf.getnames():
+            clean = n.removeprefix("./")
+            if "/" in clean:
+                out.append(clean.split("/", 1)[1])
+        return out
 
 
 def extract_patched(pkg: packages.LocalPackage, dest_root: Path) -> Path:
     """Extract the crate and apply its spec patches, like %autosetup -p1."""
-    assert (
-        pkg.crate_file and pkg.crate_file.exists()
-    ), f"{pkg.crate}: .crate missing, run regen"
-    dest = dest_root / f"{pkg.crate}-{pkg.version}"
+    if not (pkg.crate_file and pkg.crate_file.exists()):
+        util.die(f"{pkg.crate}: .crate missing, run 'rust-deps regen {pkg.crate}'")
+    dest = dest_root / f"{pkg.crate}-{pkg.crate_version}"
     shutil.rmtree(dest, ignore_errors=True)
     dest_root.mkdir(parents=True, exist_ok=True)
     with tarfile.open(pkg.crate_file) as tf:
@@ -47,7 +56,18 @@ def extract_patched(pkg: packages.LocalPackage, dest_root: Path) -> Path:
 
 def spec_patches(pkg: packages.LocalPackage) -> list[Path]:
     text = pkg.spec.read_text()
-    return [pkg.dir / m for m in re.findall(r"^Patch\d*:\s+(\S+)", text, re.M)]
+    subs = {
+        "%{crate}": pkg.crate,
+        "%{name}": pkg.rpm_name,
+        "%{version}": pkg.version or "",
+        "%{crate_version}": pkg.crate_version or "",
+    }
+    out = []
+    for m in re.findall(r"^Patch\d*:\s+(\S+)", text, re.M):
+        for k, v in subs.items():
+            m = m.replace(k, v)
+        out.append(pkg.dir / m)
+    return out
 
 
 def manifest_deps(toml: dict) -> list[dict]:
@@ -100,6 +120,8 @@ def feature_closure(
         if f in feats:
             continue
         feats.add(f)
+        if f not in features:
+            deps.add(f)  # implicit feature of an optional dependency passed in start
         for item in features.get(f, []):
             if item.startswith("dep:"):
                 deps.add(item[4:])
