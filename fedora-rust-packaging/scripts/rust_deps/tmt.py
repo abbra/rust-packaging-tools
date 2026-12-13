@@ -99,8 +99,34 @@ class TmtInfo:
     test_requires: list[str]  # what the crate's tests need besides its own subpackages
 
 
+def _check_cargo_tests(spec: str) -> list[str]:
+    """Extract %cargo_test lines from %check, handling line continuations and nested %if/%endif."""
+    joined = re.sub(r"\\\n[ \t]*", " ", spec)
+    lines = joined.splitlines()
+    in_check = False
+    depth = 0
+    out: list[str] = []
+    for ln in lines:
+        if not in_check:
+            if re.match(r"^%check\b", ln):
+                in_check = True
+            continue
+        if re.match(r"^%if\b", ln):
+            depth += 1
+        elif re.match(r"^%endif\b", ln):
+            if depth == 0:
+                break
+            depth -= 1
+        elif re.match(r"^%(?:files|changelog|package|prep|build|install)\b", ln):
+            break
+        elif re.match(r"^%cargo_test\b", ln):
+            out.append(ln)
+    return out
+
+
 def tmt_info(pkg: packages.LocalPackage) -> TmtInfo:
     """What the generated tests need to know, from the spec and the generated BuildRequires."""
+    packages.require_spec(pkg)
     res = util.run(
         ["rpmspec", "-q", "--builtrpms", "--qf", "%{name}\n", str(pkg.spec)],
         capture_output=True,
@@ -112,17 +138,8 @@ def tmt_info(pkg: packages.LocalPackage) -> TmtInfo:
     prefix = f"{pkg.rpm_name}+"
     features = [n[len(prefix) : -len("-devel")] for n in devel if n.startswith(prefix)]
     spec = pkg.spec.read_text()
-    checks = []
-    if copr.spec_runs_check(pkg.spec):
-        section = re.search(
-            r"^%check\n(.*?)(?=^%(?:endif|files|changelog|package)\b|\Z)",
-            spec,
-            re.M | re.S,
-        )
-        checks = (
-            re.findall(r"^%cargo_test\b.*$", section.group(1), re.M) if section else []
-        )
-    requires = tomllib.loads(pkg.config_file.read_text()).get("requires", {})
+    checks = _check_cargo_tests(spec) if copr.spec_runs_check(pkg.spec) else []
+    requires = util.load_toml(pkg.config_file).get("requires", {})
     brs = [ln.strip() for ln in copr.build_info(pkg)[1] if ln.strip()] if checks else []
     extra = (
         list(requires.get("build", [])) + list(requires.get("test", []))
@@ -287,10 +304,13 @@ def cmd_tmt(args) -> None:
     failed = []
     for pkg in packages.select(args.root, args.crates, args.all):
         if not (pkg.dir / "plans" / "rust-deps.fmf").exists():
-            write_tmt(pkg)
+            if args.dry_run:
+                util.info(f"   would generate tmt plan in {pkg.dir / 'plans' / 'rust-deps.fmf'}")
+            else:
+                write_tmt(pkg)
         argv = tmt_run_argv(pkg, args.project, args.chroot, how_local=escape)
         cmd = toolbox_escape(argv, pkg.dir, tmt_image(args.chroot)) if escape else argv
-        util.info(f"== tmt {pkg.crate}\n$ {' '.join(cmd)}")
+        util.info(f"== tmt {pkg.crate}\n$ {shlex.join(cmd)}")
         if not args.dry_run and util.run(cmd).returncode:
             failed.append(pkg.crate)
     if failed:
