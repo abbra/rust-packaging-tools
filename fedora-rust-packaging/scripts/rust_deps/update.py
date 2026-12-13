@@ -27,6 +27,7 @@ def update_version(
     if not pkg.version:
         return None, f"no spec yet; 'rust-deps regen {pkg.crate}' generates one"
     series = f"^{pkg.version}" if pkg.compat else "*"
+    explicit = bool(wanted)
     if wanted:
         if not any(v["num"] == wanted for v in cratesio.crate_versions(pkg.crate)):
             return None, f"{wanted} is not on crates.io (or yanked)"
@@ -38,10 +39,14 @@ def update_version(
     else:
         v = cratesio.pick_version(pkg.crate, series)
         wanted = v and v["num"]
-    if not wanted or wanted == pkg.version:
+    if not wanted:
+        return None, "no matching release on crates.io" + (
+            f" for {series}" if pkg.compat else ""
+        )
+    if wanted == pkg.version:
         return None, f"already at {pkg.version}" + (
-            "" if wanted else ", the newest release"
-        ) + (f" matching {series}" if pkg.compat and not wanted else "")
+            "" if explicit else ", the newest release"
+        ) + (f" matching {series}" if pkg.compat and not explicit else "")
     if (
         (old := versions.parse_version(pkg.version))
         and (new := versions.parse_version(wanted))
@@ -77,7 +82,7 @@ def repin_upstream_sources(
         f"   rust2rpm.toml: upstream sources moved from commit {old_sha[:12]} to {new_sha[:12]}"
     )
     sources = (
-        tomllib.loads(pkg.config_file.read_text())
+        util.load_toml(pkg.config_file)
         .get("package", {})
         .get("extra-sources", [])
     )
@@ -92,10 +97,12 @@ def edits_drift(
     toml: dict, edits: dict, suggested: dict
 ) -> tuple[list[str], list[str]]:
     """(edits the new Cargo.toml needs that cargo-toml-edits.toml lacks, entries that name nothing in it)."""
-    deps = {d["name"] for d in archives.manifest_deps(toml)}
+    manifest = archives.manifest_deps(toml)
+    dev_deps = {d["name"] for d in manifest if d["kind"] == "dev"}
+    non_dev_deps = {d["name"] for d in manifest if d["kind"] != "dev"}
     present = {
-        "drop-dev-dependencies": deps,
-        "drop-dependencies": deps,
+        "drop-dev-dependencies": dev_deps,
+        "drop-dependencies": non_dev_deps,
         "drop-features": set(toml.get("features", {})),
     }
     kept = {
@@ -115,6 +122,10 @@ def edits_drift(
         for n in edits.get(k, [])
         if n not in names
     ]
+    for k, names in (("set-version", non_dev_deps), ("set-dev-version", dev_deps)):
+        for n in edits.get(k, {}):
+            if n not in names:
+                stale.append(f"{k}: {n}")
     return new, stale
 
 
@@ -142,6 +153,8 @@ def broken_dependents(updated: dict[str, str], root: Path) -> list[str]:
 
 def cmd_update(args) -> None:
     pkgs = packages.select(args.root, args.crates, args.all)
+    if args.version and len(pkgs) != 1:
+        util.die("--version can only be used with a single crate")
     cratesio.forget_crate_versions(p.crate for p in pkgs)
     plan = []
     for pkg in pkgs:
@@ -179,23 +192,25 @@ def cmd_update(args) -> None:
             )
             old_sha = pkginit.vcs_commit(old_crate)
         new_crate = cratesio.download_crate(pkg.crate, version, pkg.dir)
-        pkginit.write_sources_file(pkg.dir, new_crate)
+        orig_cfg_text = pkg.config_file.read_text()
         missing = repin_upstream_sources(pkg, old_sha, pkginit.vcs_commit(new_crate))
         for url in missing:
             util.action(
                 f"{pkg.crate}: {url} does not exist at the new commit; fix it in rust2rpm.toml"
             )
-        if pkginit.ships_license(new_crate) and tomllib.loads(
-            pkg.config_file.read_text()
-        ).get("package", {}).get("extra-sources"):
+        if pkginit.ships_license(new_crate) and util.load_toml(pkg.config_file).get(
+            "package", {}
+        ).get("extra-sources"):
             util.action(
                 f"{pkg.crate}: {version} ships its license text; drop the license extra-sources, "
                 "license-files and [scripts.prep] copy from rust2rpm.toml if they were only for that"
             )
         if missing or not regen.regen(pkg, version):
+            if not missing:
+                pkg.config_file.write_text(orig_cfg_text)
             failed.append(pkg.crate)
             continue
-        pkg = packages.local_packages(args.root)[pkg.crate]
+        pkg = packages.reload_package(pkg.dir) or pkg
         updated[pkg.crate] = version
         toml = tomllib.loads(archives.read_crate_member(pkg.crate_file, "Cargo.toml"))
         suggested, notes = pkginit.suggest_edits(
