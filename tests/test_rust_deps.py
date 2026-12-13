@@ -1340,6 +1340,7 @@ def test_a_request_filed_before_marks_existed_is_recognised(tmp_path, monkeypatc
     (d / "rust2rpm.toml").write_text("[tests]\n")
     (d / "rust-zmij-1.0.23-1.fc45.src.rpm").write_text("")
     assert rd.tui_overview.tui_stage(pkg).name == "requested"
+    monkeypatch.setattr(rd.fedora, "fedora_index", lambda refresh=False, target="": rd.fedora.FedoraIndex({}))
     monkeypatch.setattr(rd.reviewplan, "dist_git_has", lambda name: True)
     monkeypatch.setattr(rd.build, "build_stages", lambda pkgs, root, warn_outside=True: [[pkg]])
     monkeypatch.setattr(rd.build, "local_deps", lambda pkgs, root: {pkg.crate: set()})
@@ -3124,3 +3125,202 @@ def test_tui_app_onboarding_routes_crates_and_projects(tmp_path, tui_cache):
             assert _sheet_argv(app.screen) == [str(project)]
 
     asyncio.run(drive())
+
+
+def test_install_sh_safety_and_zip(tmp_path):
+    """install.sh refuses to overwrite the source tree or unrelated live symlinks,
+    and creates parent directories for --zip."""
+    repo_root = Path(__file__).resolve().parent.parent
+    script = repo_root / "install.sh"
+
+    # refusing to overwrite source tree when --dest points at the repo root
+    res = subprocess.run(
+        [str(script), "--dest", str(repo_root)], capture_output=True, text=True
+    )
+    assert res.returncode != 0
+    assert "refusing to modify source tree" in res.stderr
+    assert (repo_root / "fedora-rust-packaging" / "SKILL.md").exists()
+
+    # refusing to delete an unrelated live symlink without SKILL.md
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    dest_dir = tmp_path / "skills"
+    dest_dir.mkdir()
+    (dest_dir / "fedora-rust-packaging").symlink_to(other_dir)
+    res = subprocess.run(
+        [str(script), "--dest", str(dest_dir)], capture_output=True, text=True
+    )
+    assert res.returncode != 0
+    assert "not this skill" in res.stderr
+    assert (dest_dir / "fedora-rust-packaging").is_symlink()
+
+    # dangling symlink IS replaced cleanly
+    (dest_dir / "fedora-rust-packaging").unlink()
+    (dest_dir / "fedora-rust-packaging").symlink_to(tmp_path / "nonexistent-checkout")
+    res = subprocess.run(
+        [str(script), "--dest", str(dest_dir)], capture_output=True, text=True
+    )
+    assert res.returncode == 0
+    assert (dest_dir / "fedora-rust-packaging" / "SKILL.md").exists()
+
+    # --zip creates missing parent directory
+    zip_out = tmp_path / "nested" / "dir" / "skill.zip"
+    res = subprocess.run(
+        [str(script), "--zip", str(zip_out)], capture_output=True, text=True
+    )
+    assert res.returncode == 0
+    assert zip_out.exists()
+
+
+def test_rpm_tilde_prerelease_versions_and_crate_file(tmp_path):
+    assert rd.versions.parse_version("1.0.0~alpha.1") == rd.versions.parse_version("1.0.0-alpha.1")
+    assert rd.versions.req_matches("^1.0.0-alpha.1", "1.0.0~alpha.2")
+    idx = rd.fedora.FedoraIndex({"foo": {"1.0.0~alpha.2": {""}}})
+    assert idx.best("foo", "^1.0.0-alpha.1") == "1.0.0~alpha.2"
+    d = make_package(tmp_path, "foo", "rust-foo", "1.0.0~alpha.2")
+    pkg = rd.packages.local_packages(tmp_path)["foo"]
+    assert pkg.crate_version == "1.0.0-alpha.2"
+    assert pkg.crate_file == d / "foo-1.0.0-alpha.2.crate"
+
+
+def test_feature_closure_implicit_start_and_resolver_dep_features(monkeypatch):
+    # implicit optional dependency feature passed directly in start
+    _, deps, _ = rd.archives.feature_closure({"default": []}, {"serde", "default"})
+    assert "serde" in deps
+
+    # resolver forwards dep_features and upgrades "fedora" -> "features"
+    monkeypatch.setattr(
+        rd.cratesio,
+        "crate_versions",
+        lambda name: [{"num": "1.0.0", "yanked": False, "features": {"default": ["dep-b/extra"]}}]
+        if name == "dep-a"
+        else [],
+    )
+    monkeypatch.setattr(
+        rd.cratesio,
+        "crate_dependencies",
+        lambda name, ver: [
+            {
+                "crate_id": "dep-b",
+                "name": "dep-b",
+                "req": "^1.0",
+                "optional": False,
+                "default_features": True,
+                "features": [],
+                "kind": "normal",
+                "target": None,
+            }
+        ]
+        if name == "dep-a"
+        else [],
+    )
+    idx = rd.fedora.FedoraIndex({"dep-b": {"1.0.0": {""}}})
+    needed = rd.resolver.resolve(
+        [
+            ("dep-b", "^1.0", "root", ["default"]),
+            ("dep-a", "^1.0", "root", ["default"]),
+        ],
+        idx,
+        {},
+        report_provided=True,
+    )
+    assert needed["dep-b@1.0.0"].status == "features"
+    assert needed["dep-b@1.0.0"].missing_features == ["extra"]
+
+
+def test_cratesio_pick_version_uses_semver_order(monkeypatch):
+    # crates.io returns by publication date: backport 1.4.2 published after 1.5.0
+    monkeypatch.setattr(
+        rd.cratesio,
+        "_cached_json",
+        lambda url, key, max_age: {
+            "versions": [
+                {"num": "1.4.2", "yanked": False},
+                {"num": "1.5.0", "yanked": False},
+                {"num": "1.4.1", "yanked": False},
+            ]
+        },
+    )
+    rd.cratesio.crate_versions.cache_clear()
+    assert rd.cratesio.pick_version("demo", "^1.0")["num"] == "1.5.0"
+
+
+def test_copr_target_index_respects_refresh(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rd.copr, "_TARGET_INDEX", {})
+    monkeypatch.setattr(
+        rd.fedora,
+        "fedora_index",
+        lambda refresh=False, chroot=None: calls.append((refresh, chroot)) or rd.fedora.FedoraIndex({}),
+    )
+    rd.copr.target_index("fedora-44-x86_64", refresh=False)
+    rd.copr.target_index("fedora-44-x86_64", refresh=False)
+    rd.copr.target_index("fedora-44-x86_64", refresh=True)
+    assert calls == [(False, "fedora-44-x86_64"), (True, "fedora-44-x86_64")]
+
+
+def test_write_tests_table_removes_subtables(tmp_path):
+    d = make_package(tmp_path, "foo", "rust-foo", "1.0.0")
+    (d / "rust2rpm.toml").write_text(
+        '[package]\nsummary = "hi"\n\n[tests]\nrun = ["lib"]\n\n[tests.skip]\nlib = ["a"]\n'
+    )
+    pkg = rd.packages.local_packages(tmp_path)["foo"]
+    rd.trial.write_tests_table(pkg, {"run": ["lib"], "skip": {"lib": ["b"]}, "comments": ["reason"]})
+    parsed = tomllib.loads((d / "rust2rpm.toml").read_text())
+    assert parsed["tests"]["skip"] == {"lib": ["b"]}
+    assert parsed["tests"]["comments"] == ["reason"]
+
+
+def test_distgit_push_dry_run_does_not_execute(tmp_path, monkeypatch, capsys):
+    d = make_package(tmp_path, "foo", "rust-foo", "1.0.0")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (d / rd.distgit.UPDATE_STATE).write_text(
+        json.dumps(
+            {
+                "checkout": str(checkout),
+                "branch": "update-1.0.0",
+                "target": "rawhide",
+                "first": False,
+                "version": "1.0.0",
+                "lookaside": ["foo-1.0.0.crate"],
+                "pushed": False,
+            }
+        )
+    )
+    pkg = rd.packages.local_packages(tmp_path)["foo"]
+    monkeypatch.setattr(rd.distgit.shutil, "which", lambda name: "/usr/bin/fedpkg")
+    monkeypatch.setattr(
+        rd.util,
+        "run",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not run subprocess on dry_run")),
+    )
+    assert rd.distgit.push_update(pkg, dry_run=True) is True
+    out = capsys.readouterr().out
+    assert "would upload to lookaside: foo-1.0.0.crate" in out
+    assert "would push update-1.0.0" in out
+
+
+def test_posted_srpm_matches_and_tui_fixes(tmp_path):
+    assert rd.reviewrequest.posted_srpm_matches(
+        "https://example.org/rust-foo-1.0.0-1.fc44.src.rpm", "rust-foo-1.0.0-1"
+    )
+    assert not rd.reviewrequest.posted_srpm_matches(
+        "https://example.org/rust-foo-1.0.0-10.fc44.src.rpm", "rust-foo-1.0.0-1"
+    )
+    # single-line [tests].comments parsing and replacement
+    toml_text = '[tests]\nrun = ["lib"]\ncomments = ["TODO: why"]\n'
+    assert rd.tui_overview.tests_table_comments(toml_text) == ["TODO: why"]
+    replaced = rd.tui_overview.replace_tests_comments(toml_text, ["needs network"])
+    assert rd.tui_overview.tests_table_comments(replaced) == ["needs network"]
+    # flat list JSON table shape
+    assert rd.tui_results.parse_json_table(["a", "b"]) == (["value"], [["a"], ["b"]])
+    # project paths with spaces
+    spaced = tmp_path / "my project"
+    spaced.mkdir()
+    assert rd.tui_actions.is_project_path(str(spaced)) is True
+    # follow_ups strips @=version pins
+    d = make_package(tmp_path, "bar", "rust-bar", "0.2.0")
+    steps = rd.tui_actions.follow_ups(tmp_path, ["bar@=0.2.0"], after="init")
+    assert steps and steps[0][1] == ["bar"]
+
