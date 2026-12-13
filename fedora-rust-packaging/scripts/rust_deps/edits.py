@@ -26,12 +26,15 @@ EDIT_KEYS = {
 def load_edits(path: Path) -> dict:
     if not path.exists():
         return {}
-    edits = tomllib.loads(path.read_text())
+    edits = util.load_toml(path)
     for k, v in edits.items():
         if k not in EDIT_KEYS:
             util.die(f"{path}: unknown key '{k}' (known: {', '.join(EDIT_KEYS)})")
         if not isinstance(v, EDIT_KEYS[k]):
             util.die(f"{path}: '{k}' must be a {EDIT_KEYS[k].__name__}")
+    for name, spec in (edits.get("add-dev-dependencies") or {}).items():
+        if isinstance(spec, dict) and "version" not in spec:
+            util.die(f"{path}: add-dev-dependencies.{name} must set 'version'")
     return {k: v for k, v in edits.items() if v}
 
 
@@ -63,12 +66,13 @@ def apply_edits(text: str, edits: dict) -> str:
     declare = bool(dropped) and lint.get("level") != "allow"
 
     out = []
+    saw_features = False
     for block in re.split(r"\n(?=\[)", text):
         header = block.split("\n", 1)[0].strip()
         if declare and header == "[lints.rust.unexpected_cfgs]":
             continue  # written again below, with the dropped features
         if declare and header == "[lints.rust]":
-            block = re.sub(r"(?m)^unexpected_cfgs\s*=.*\n?", "", block)
+            block = re.sub(r"(?ms)^unexpected_cfgs\s*=\s*(?:\{.*?\}|[^\n]*)\n?", "", block)
         m = re.match(
             r"""^\[(?:target\.(?:'[^']*'|"[^"]*")\.)?(dev-dependencies|dependencies|build-dependencies)\.([^\]]+)\]$""",
             header,
@@ -80,17 +84,21 @@ def apply_edits(text: str, edits: dict) -> str:
                 if name in drop_dev:
                     continue
                 if name in set_dev_ver:
+                    val = json.dumps(set_dev_ver[name])
                     block = re.sub(
                         r'(?m)^version = "[^"]*"',
-                        f'version = "{set_dev_ver[name]}"',
+                        lambda _m, v=val: f"version = {v}",
                         block,
                     )
             else:
                 if name in drop_dep:
                     continue
                 if name in set_ver:
+                    val = json.dumps(set_ver[name])
                     block = re.sub(
-                        r'(?m)^version = "[^"]*"', f'version = "{set_ver[name]}"', block
+                        r'(?m)^version = "[^"]*"',
+                        lambda _m, v=val: f"version = {v}",
+                        block,
                     )
         m = re.match(r"^\[\[(test|bench|example|bin)\]\]$", header)
         if m:
@@ -98,11 +106,15 @@ def apply_edits(text: str, edits: dict) -> str:
             if nm and f"{m.group(1)}:{nm.group(1)}" in drop_targets:
                 continue
         if header == "[features]":
+            saw_features = True
             block = _edit_features(
                 block, drop_feat, feature_refs, edits.get("add-default-features", [])
             )
         out.append(block)
     text = "\n".join(out)
+    if not saw_features and (add_default := edits.get("add-default-features")):
+        vals = ", ".join(json.dumps(f) for f in add_default)
+        text = text.rstrip("\n") + f"\n\n[features]\ndefault = [{vals}]\n"
 
     if add_dev := edits.get("add-dev-dependencies"):
         text = text.rstrip("\n") + "\n"
@@ -137,7 +149,8 @@ def _edit_features(block: str, drop_feat: set, drop_dep: set, add_default: list)
     for ln in block.split("\n"):
         fm = re.match(r'^"?([A-Za-z0-9_.+-]+)"? = (\[.*)$', ln)
         if fm and fm.group(1) in drop_feat:
-            skipping = not fm.group(2).rstrip().endswith("]")
+            val_no_comment = re.sub(r"#.*$", "", fm.group(2)).rstrip()
+            skipping = not val_no_comment.endswith("]")
             continue
         if skipping:
             if ln.startswith("]"):
@@ -147,22 +160,36 @@ def _edit_features(block: str, drop_feat: set, drop_dep: set, add_default: list)
     block = "\n".join(res)
     for name in drop_feat | drop_dep:
         ref = r'"(?:dep:)?' + re.escape(name) + r'\??(?:/[^"]*)?"'
-        block = re.sub(r"\n[ \t]*" + ref + r",", "", block)  # multi-line list entry
-        block = re.sub(ref + r",?[ \t]*", "", block)  # single-line list entry
+        block = re.sub(r"\n[ \t]*" + ref + r",?", "", block)  # multi-line list entry
+        # single-line list entry: only strip inside the RHS list (after " = [")
+        block = re.sub(
+            r"(?m)^(\"?[A-Za-z0-9_.+-]+\"? = \[)(.*)$",
+            lambda m, r=ref: m.group(1) + re.sub(r + r",?[ \t]*", "", m.group(2)),
+            block,
+        )
     block = re.sub(r"\[\s*\]", "[]", block)
     for f in add_default:
         if re.search(r"(?m)^default = \[\]", block):
-            block = re.sub(r"(?m)^default = \[\]", f'default = ["{f}"]', block, count=1)
+            block = re.sub(
+                r"(?m)^default = \[\]",
+                lambda _m, feat=f: f"default = [{json.dumps(feat)}]",
+                block,
+                count=1,
+            )
         elif re.search(r"(?m)^default = \[", block):
             block = re.sub(
-                r"(?m)^default = \[", f'default = [\n    "{f}",', block, count=1
+                r"(?m)^default = \[",
+                lambda _m, feat=f: f"default = [\n    {json.dumps(feat)},",
+                block,
+                count=1,
             )
         else:
             # no explicit default: cargo's implicit default enables no optional crate,
             # so declare a default list to enable the feature
             block = re.sub(
-                r"(?m)^\[features\].*\n",
-                lambda m: m.group(0) + f'default = ["{f}"]\n',
+                r"(?m)^\[features\][^\n]*(?:\n|$)",
+                lambda m, feat=f: m.group(0).rstrip("\n")
+                + f"\ndefault = [{json.dumps(feat)}]\n",
                 block,
                 count=1,
             )
