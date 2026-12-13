@@ -58,9 +58,9 @@ def cmd_status(args) -> None:
         releases[host_release()] = fedora.fedora_index(args.refresh)
     for t in chroots:
         chroot = release_chroot(t)
-        releases.setdefault(
-            fedora.chroot_release(chroot), fedora.fedora_index(args.refresh, chroot)
-        )
+        rel = fedora.chroot_release(chroot)
+        if rel not in releases:
+            releases[rel] = fedora.fedora_index(args.refresh, chroot)
     pkgs = packages.select(args.root, args.crates, args.all or not args.crates)
     if args.refresh:
         cratesio.forget_crate_versions(p.crate for p in pkgs)
@@ -77,14 +77,15 @@ def cmd_status(args) -> None:
         )
     ]
     for pkg in pkgs:
-        latest = cratesio.pick_version(pkg.crate)
+        series = f"^{pkg.version}" if pkg.compat and pkg.version else "*"
+        latest = cratesio.pick_version(pkg.crate, series)
         srpm = list(pkg.dir.glob(f"{pkg.rpm_name}-{pkg.version}-*.src.rpm"))
         rows.append(
             (
                 pkg.crate + (" (compat)" if pkg.compat else ""),
                 pkg.version or "-",
                 (latest or {}).get("num", "?")
-                + ("" if latest and latest["num"] == pkg.version else " *"),
+                + (" *" if latest and latest["num"] != pkg.version else ""),
                 *(
                     version_cell(
                         idx.versions(pkg.crate), pkg.version, args.all_versions
