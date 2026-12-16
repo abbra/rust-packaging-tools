@@ -1104,6 +1104,31 @@ def test_adopted_package_builds_where_missing(tmp_path, monkeypatch):
     assert not pkg.builds_in("fedora-rawhide-x86_64")
 
 
+def test_review_scopes_dep_lookup_to_selected_package(tmp_path, monkeypatch):
+    # engine -> ciborium -> ciborium-io; "unrelated" is a dependency of none of them
+    for c in ("engine", "ciborium", "ciborium-io", "unrelated"):
+        make_package(tmp_path, c, f"rust-{c}", "0.2.2")
+    deps = {"engine": {"ciborium"}, "ciborium": {"ciborium-io"},
+            "ciborium-io": set(), "unrelated": {"engine"}}
+    consulted = []
+    def fake_build_deps(p):
+        consulted.append(p.crate)
+        return deps[p.crate]
+    monkeypatch.setattr(rd.build, "build_deps", fake_build_deps)
+    monkeypatch.setattr(rd.copr, "target_index", lambda chroot, refresh=False:
+                        rd.fedora.FedoraIndex({}))
+    monkeypatch.setattr(rd.review.shutil, "which", lambda _: "/usr/bin/fedora-review")
+    monkeypatch.setattr(rd.review, "review_one",
+                        lambda pkg, chroot, results, closure, local: True)
+    rd.review.cmd_review(argparse.Namespace(
+        root=tmp_path, crates=["engine"], all=False, localrepo=None,
+        chroot="fedora-rawhide-x86_64"))
+    # only the selected package and its transitive local deps are consulted,
+    # never an unrelated package under --root
+    assert "unrelated" not in consulted
+    assert {"engine", "ciborium", "ciborium-io"} <= set(consulted)
+
+
 def test_review_takes_adopted_deps_from_the_chroot(tmp_path, monkeypatch):
     for c in ("engine", "ciborium", "ciborium-io"):
         make_package(tmp_path, c, f"rust-{c}", "0.2.2")
