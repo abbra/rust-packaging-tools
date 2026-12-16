@@ -160,7 +160,17 @@ def cmd_review(args) -> None:
         for p in s
     ]
     local = packages.local_packages(args.root)
-    deps = build.local_deps([p for p in local.values() if p.version], args.root)
+    # Scope dependency lookup to the selected packages and their transitive local
+    # dependencies, so unrelated packages under --root are not processed.
+    deps: dict[str, set[str]] = {}
+    todo = [p for p in pkgs if p.version]
+    while todo:
+        p = todo.pop()
+        if p.crate in deps:
+            continue
+        ds = build.build_deps(p) & set(local)
+        deps[p.crate] = ds
+        todo += [local[d] for d in ds if local[d].version]
     results = (
         Path(args.localrepo or (config.CACHE_DIR / "mock-repo"))
         / "results"
