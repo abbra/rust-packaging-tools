@@ -1079,6 +1079,16 @@ BuildRequires, read from their Cargo `links` key (`ssl` gives
 `clang-devel`. A `-sys` crate with an unknown library gets a FIXME comment.
 Without `--vendor` the `crate()-devel` packages bring them.
 
+The mapping is the data file `scripts/rust_deps/native.toml`: `[links]` maps a
+`links` value to a BuildRequires, and `[crates.NAME]` gives the `requires` and
+the `env` (exported before `cargo` runs in that build's `%build` and `%check`)
+of a crate whose `build.rs` needs a toolchain but has no `links` key (`rocm-rs`:
+the ROCm `-devel` packages and `ROCM_PATH=%{_prefix}`). Overlay it with
+`<root>/native-requires.toml` or `--native-table FILE` (repeatable), in the same
+format: entries replace the shipped ones by key, and an empty value (`z = ""`,
+or a crate with `requires = []`) removes one. `--build-requires DEP` adds one
+BuildRequires without a table.
+
 `--vendor` is the last resort for crates Fedora lacks: it runs `cargo vendor`
 into `<name>-<version>-vendor.tar.xz` (Source1) and writes the vendored form
 (`%cargo_prep -v vendor`, no `%cargo_generate_buildrequires`,
