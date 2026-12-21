@@ -56,7 +56,7 @@ Either way you use this tool, the underlying system packages are the same:
 ```
 sudo dnf install python3 rust2rpm cargo git rpm-build rpmdevtools rpmlint dnf5 patch util-linux iproute
 # optional: mock, fedora-review (plus 'sudo usermod -aG mock $USER'), copr-cli, fedpkg, koji,
-#           tmt+provision-container (for 'tmt'), python3-textual (for 'tui')
+#           tmt+provision-container (for 'tmt'), python3-textual (for 'tui'), python3-tomlkit (for 'project --variant')
 ```
 
 Using [toolbx](https://containertoolbx.org/install/) is recommended, as it

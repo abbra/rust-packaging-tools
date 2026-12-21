@@ -22,7 +22,7 @@ can still regenerate each spec.
 
 ```
 sudo dnf install python3 rust2rpm cargo rpm-build rpmdevtools rpmlint dnf5 patch util-linux iproute
-# optional: mock, fedora-review (plus 'sudo usermod -aG mock $USER'), copr-cli, python3-textual (for 'tui')
+# optional: mock, fedora-review (plus 'sudo usermod -aG mock $USER'), copr-cli, python3-textual (for 'tui'), python3-tomlkit (for 'project --variant')
 ```
 
 `rust2rpm` provides the `python3-cargo2rpm` module that `rust-deps` uses for
