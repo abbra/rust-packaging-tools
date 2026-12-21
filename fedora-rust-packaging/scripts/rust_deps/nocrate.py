@@ -451,27 +451,40 @@ NATIVE_LINKS = {
 }
 
 
-def native_requires(manifest: Path, scope: str) -> tuple[list[str], list[str]]:
+# crates whose build.rs finds a toolchain on its own without a Cargo 'links' key -> (BuildRequires, environment)
+CRATE_NATIVE = {
+    "rocm-rs": (["rocm-hip-devel", "hipcc", "rocblas-devel", "rocsolver-devel", "rocfft-devel", "rocrand-devel",
+                 "rocsparse-devel", "miopen-devel"],
+                {"ROCM_PATH": "%{_prefix}"}),  # defaults to /opt/rocm; Fedora installs ROCm under /usr
+}
+
+
+def native_requires(manifest: Path, scope: str, feat: list[str] | None = None) -> tuple[list[str], list[str], dict[str, str]]:
     """BuildRequires for the C libraries the linked -sys crates need, from their Cargo 'links' key, and the
-    -sys crates whose library is unknown. bindgen needs libclang. Only crates the build uses (cargo tree)."""
+    -sys crates whose library is unknown, and the environment the build needs. bindgen needs libclang. Only crates
+    the build uses (cargo tree, with the feature arguments feat)."""
     res = util.run(
         ["cargo", "tree", *(scope.split() or ["--workspace"]), "--manifest-path", str(manifest), "--locked",
-         "-e", "normal,build", "--prefix", "none"], capture_output=True)
+         "-e", "normal,build", "--prefix", "none", *(feat or [])], capture_output=True)
     used = {ln.split()[0] for ln in res.stdout.splitlines() if ln.strip()} if res.returncode == 0 else None
-    meta = util.run(["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest)],
+    meta = util.run(["cargo", "metadata", "--format-version", "1", "--locked", "--all-features", "--manifest-path", str(manifest)],
                     capture_output=True)  # resolver.cargo_metadata is --no-deps: no links of dependencies
     reqs: dict[str, None] = {}
     unknown: list[str] = []
+    env: dict[str, str] = {}
     for p in json.loads(meta.stdout)["packages"] if meta.returncode == 0 else []:
         if used is not None and p["name"] not in used:
             continue
-        if p["name"] == "bindgen":
+        if p["name"] in CRATE_NATIVE:
+            reqs.update(dict.fromkeys(CRATE_NATIVE[p["name"]][0]))
+            env.update(CRATE_NATIVE[p["name"]][1])
+        elif p["name"] == "bindgen":
             reqs["clang-devel"] = None
         elif p.get("links") in NATIVE_LINKS:
             reqs[NATIVE_LINKS[p["links"]]] = None
         elif p["name"].endswith("-sys") and p.get("links") and p["name"] not in ("linux-raw-sys", "windows-sys"):
             unknown.append(f"{p['name']} (links {p['links']})")
-    return list(reqs), sorted(unknown)
+    return list(reqs), sorted(unknown), env
 
 
 def render_spec(
@@ -500,6 +513,7 @@ def render_spec(
     builds: list[variants.Build] | None = None,
     git_config: tuple = (),
     lock_source: bool = False,
+    env: dict[str, str] | None = None,
 ) -> str:
     lic = " AND\n    ".join(top_level_terms(license_summary))
     groups = groups or [Group("", summary, bins=list(bins))]
@@ -586,7 +600,7 @@ def render_spec(
             "",
         ]
     lines += ["%build"]
-    for b in builds or [Build("", flags, frozenset())]:
+    for b in builds or [Build("", flags, frozenset(), env=env or {})]:
         lines += in_dir(b, [
             f"%cargo_build{b.flags}{args}",
             f"%{{cargo_license_summary{b.flags}}}",
@@ -606,7 +620,7 @@ def render_spec(
     lines += [x for g in groups for x in g.build]
     lines += ["", "%install", *(x for _, ins, _, _ in rendered for x in ins),
               *(f"install -Dpm 0755 {b.dir}/target/rpm/{x} %{{buildroot}}%{{_bindir}}/{x}-{b.name}" for b in extra for x in bins), *(["%cmake_install"] if cmake else []),
-              "", "%check", *(x for b in builds or [Build("", flags, frozenset())] for x in in_dir(b, [f"%cargo_test{b.flags}{args}"])),
+              "", "%check", *(x for b in builds or [Build("", flags, frozenset(), env=env or {})] for x in in_dir(b, [f"%cargo_test{b.flags}{args}"])),
               *(["%ctest"] if cmake and cmake.tests else []),
               *(x for g in groups for x in g.check), ""]
     for g, (_, _, files, _) in zip(groups, rendered):
@@ -642,7 +656,8 @@ Build = variants.Build
 
 
 def in_dir(b: Build, body: list[str]) -> list[str]:
-    """The lines run in the tree of build b."""
+    """The lines run in the tree of build b, with its environment."""
+    body = [*(f"export {k}={v}" for k, v in b.env.items()), *body]
     return body if not b.name else [f"pushd {b.dir}", *body, "popd"]
 
 
@@ -740,7 +755,7 @@ def plan_builds(args, members: list[dict], bin_pkgs: list[str], name: str, versi
     return builds
 
 
-def make_trees(builds: list[Build], root: Path, members: list[dict], pkg_dir: Path, bin_pkgs: list[str], name: str, version: str) -> str | None:
+def make_trees(builds: list[Build], root: Path, members: list[dict], pkg_dir: Path, bin_pkgs: list[str], name: str, version: str, scope: str) -> str | None:
     """Write the patch of each distinct tree, one vendor tarball of the crates all trees share and one of each
     tree's own crates; the License of them all."""
     done: dict = {}
@@ -762,6 +777,7 @@ def make_trees(builds: list[Build], root: Path, members: list[dict], pkg_dir: Pa
                 util.info(f"   {b.name or 'main'}: pruned " + ", ".join(sorted(f"{k} of {p}" for p, k in b.drop)))
             elif b.drop:
                 tree = Path(tmp) / next(x.name or "main" for x in builds if x.drop == b.drop)
+            b.requires, b.unknown, b.env = native_requires(tree / "Cargo.toml", scope, regen.cargo_feature_flags(b.flags.split()))
             lic = regen.license_summary(tree, regen.cargo_feature_flags(b.flags.split()), bin_pkgs)
             if lic:
                 lics += top_level_terms(lic)
@@ -830,7 +846,7 @@ def cmd_project(args) -> None:
     builds = plan_builds(args, list(members.values()), bin_pkgs, name, version)
     if builds:
         pkg_dir.mkdir(parents=True, exist_ok=True)
-        lic = make_trees(builds, root, list(members.values()), pkg_dir, bin_pkgs, name, version) or lic
+        lic = make_trees(builds, root, list(members.values()), pkg_dir, bin_pkgs, name, version, scope) or lic
     summary = args.summary or summary_of(first.get("description"))
     url = args.url or first.get("repository") or first.get("homepage")
     source_license = first.get("license")
@@ -859,7 +875,15 @@ def cmd_project(args) -> None:
             cmake.files = split_cmake(groups, name, cmake.files)
     system = system_crates_manifest(root, args.refresh, args.target) if args.vendor else []
     # without --vendor the crate()-devel packages bring the C libraries they link
-    native, native_unknown = native_requires(manifest, scope) if args.vendor else ([], [])
+    env: dict[str, str] = {}
+    if builds:
+        native = [r for b in builds for r in b.requires]
+        native_unknown = sorted({u for b in builds for u in b.unknown})
+    elif args.vendor:
+        native, native_unknown, env = native_requires(manifest, scope, regen.cargo_feature_flags(flags.split()))
+    else:
+        native, native_unknown = [], []
+    native = list(dict.fromkeys([*native, *(args.build_requires or [])]))
     lock_source = (root / "Cargo.lock").is_file() and util.run(
         ["git", "-C", str(root), "ls-files", "--error-unmatch", "Cargo.lock"], capture_output=True).returncode != 0
     if lock_source and args.vendor:
@@ -897,6 +921,7 @@ def cmd_project(args) -> None:
         builds=builds,
         git_config=git_config,
         lock_source=lock_source and args.vendor,
+        env=env,
     )
     pkg_dir.mkdir(parents=True, exist_ok=True)
     spec_path.write_text(spec)

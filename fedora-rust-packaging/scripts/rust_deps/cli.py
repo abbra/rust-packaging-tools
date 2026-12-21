@@ -124,6 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="also build this CMake subproject of the tree (%%cmake, %%cmake_build, %%cmake_install, %%ctest); "
         "BuildRequires come from its pkg_check_modules() calls",
     )
+    sp.add_argument("--build-requires", action="append", metavar="DEP", help="add BuildRequires: DEP (repeatable)")
     sp.add_argument(
         "--variant",
         action="append",

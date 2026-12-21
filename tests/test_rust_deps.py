@@ -3654,7 +3654,7 @@ def project_args(root: Path, project: Path, **kw):
     import argparse
     d = dict(project=project, root=root, name=None, version=None, summary=None, url=None, source=None,
              bin=None, all_features=False, no_default_features=False, features=None, vendor=False, force=False,
-             split=False, target=None, refresh=False, cmake=None, variant=None)
+             split=False, target=None, refresh=False, cmake=None, variant=None, build_requires=None)
     return argparse.Namespace(**{**d, **kw})
 
 
@@ -3799,15 +3799,17 @@ def test_artifacts_get_installed_and_selinux_gets_a_subpackage(tmp_path):
 
 
 def test_native_requires_come_from_linked_sys_crates(monkeypatch, tmp_path):
-    tree = "app v1\nnative-ossl-sys v0.4.0\nbindgen v0.72.1\nfoo-sys v1\nlinux-raw-sys v1\n"
+    tree = "app v1\nnative-ossl-sys v0.4.0\nbindgen v0.72.1\nfoo-sys v1\nlinux-raw-sys v1\nrocm-rs v0.5\n"
     pkgs = [{"name": "native-ossl-sys", "links": "ssl"}, {"name": "bindgen", "links": None},
+            {"name": "rocm-rs", "links": None},
             {"name": "foo-sys", "links": "foo"}, {"name": "linux-raw-sys", "links": None},
             {"name": "zlib-sys", "links": "z"}]  # zlib-sys is not in the tree: another platform's
     out = lambda cmd: tree if cmd[1] == "tree" else json.dumps({"packages": pkgs})
     monkeypatch.setattr(rd.nocrate.util, "run",
                         lambda cmd, **k: type("R", (), {"returncode": 0, "stdout": out(cmd)})())
-    reqs, unknown = rd.nocrate.native_requires(tmp_path / "Cargo.toml", "")
-    assert reqs == ["pkgconfig(openssl)", "clang-devel"] and unknown == ["foo-sys (links foo)"]
+    reqs, unknown, env = rd.nocrate.native_requires(tmp_path / "Cargo.toml", "")
+    assert reqs[:2] == ["pkgconfig(openssl)", "clang-devel"] and "rocm-hip-devel" in reqs
+    assert unknown == ["foo-sys (links foo)"] and env == {"ROCM_PATH": "%{_prefix}"}
 
 
 def test_split_moves_nm_plugin_and_desktop_launcher_into_packages(tmp_path):

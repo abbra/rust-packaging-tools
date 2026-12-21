@@ -6,7 +6,7 @@ which the optional Git dependencies the variant does not enable are removed from
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import difflib
 import shutil
@@ -25,6 +25,9 @@ class Build:
     patch: str | None = None
     vendor_n: int = 0
     patch_n: int = 0
+    requires: list = field(default_factory=list)  # BuildRequires for the C libraries and toolchains it links
+    unknown: list = field(default_factory=list)
+    env: dict = field(default_factory=dict)  # exported before cargo runs
     git_config: tuple = ()  # .cargo/config.toml lines that replace the Git sources by vendor/
 
     @property
