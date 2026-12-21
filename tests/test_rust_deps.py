@@ -3835,3 +3835,13 @@ def test_split_moves_nm_plugin_and_desktop_launcher_into_packages(tmp_path):
                                   doc_files=[], groups=groups)
     assert "%package -n NetworkManager-a-gnome" in spec and "%files -n NetworkManager-a\n" in spec
     assert "%package editor\nSummary:        Desktop launcher a-editor of a\nBuildArch:      noarch\nRequires:       %{name} = " in spec
+
+
+def test_examples_and_benchmarks_are_not_shipped_by_default(tmp_path):
+    ex = {"manifest_path": str(tmp_path / "example" / "Cargo.toml")}
+    app = {"manifest_path": str(tmp_path / "app" / "Cargo.toml")}
+    (tmp_path / "example").mkdir()
+    (tmp_path / "app").mkdir()
+    assert rd.nocrate.not_shipped(tmp_path, ex, "chat")
+    assert rd.nocrate.not_shipped(tmp_path, app, "topk_bench")
+    assert not rd.nocrate.not_shipped(tmp_path, app, "appd")
