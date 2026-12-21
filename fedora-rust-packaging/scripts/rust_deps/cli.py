@@ -124,6 +124,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="also build this CMake subproject of the tree (%%cmake, %%cmake_build, %%cmake_install, %%ctest); "
         "BuildRequires come from its pkg_check_modules() calls",
     )
+    sp.add_argument("--native-table", action="append", type=Path, metavar="FILE",
+                    help="overlay on native.toml (also <root>/native-requires.toml): BuildRequires per links key / crate")
     sp.add_argument("--build-requires", action="append", metavar="DEP", help="add BuildRequires: DEP (repeatable)")
     sp.add_argument(
         "--variant",

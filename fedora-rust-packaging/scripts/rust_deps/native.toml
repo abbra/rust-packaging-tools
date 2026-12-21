@@ -1,0 +1,33 @@
+# BuildRequires for what a project links, used by 'rust-deps project --vendor'.
+# Overlay with <root>/native-requires.toml or --native-table FILE (same format; an empty value removes an entry).
+
+# Cargo 'links' key of a -sys crate -> BuildRequires
+[links]
+ssl = "pkgconfig(openssl)"
+openssl = "pkgconfig(openssl)"
+crypto = "pkgconfig(openssl)"
+clang = "clang-devel"
+z = "pkgconfig(zlib)"
+zstd = "pkgconfig(libzstd)"
+lzma = "pkgconfig(liblzma)"
+bz2 = "bzip2-devel"
+sqlite3 = "pkgconfig(sqlite3)"
+git2 = "pkgconfig(libgit2)"
+curl = "pkgconfig(libcurl)"
+pq = "pkgconfig(libpq)"
+dbus-1 = "pkgconfig(dbus-1)"
+udev = "pkgconfig(libudev)"
+alsa = "pkgconfig(alsa)"
+sodium = "pkgconfig(libsodium)"
+pcre2-8 = "pkgconfig(libpcre2-8)"
+fontconfig = "pkgconfig(fontconfig)"
+freetype = "pkgconfig(freetype2)"
+gtk-3 = "pkgconfig(gtk+-3.0)"
+gtk-4 = "pkgconfig(gtk4)"
+
+# crates whose build.rs finds a toolchain without a 'links' key: BuildRequires and the environment exported
+# before cargo runs
+[crates.rocm-rs]
+requires = ["rocm-hip-devel", "hipcc", "rocblas-devel", "rocsolver-devel", "rocfft-devel", "rocrand-devel",
+            "rocsparse-devel", "miopen-devel"]
+env = { ROCM_PATH = "%{_prefix}" }  # defaults to /opt/rocm; Fedora installs ROCm under /usr

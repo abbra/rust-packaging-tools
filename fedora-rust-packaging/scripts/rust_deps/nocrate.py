@@ -441,25 +441,28 @@ def cmake_trial_install(root: Path, sub: CMakeSub) -> list[str] | None:
 
 
 # Cargo "links" value (the C library a -sys crate builds or finds) -> BuildRequires
-NATIVE_LINKS = {
-    "ssl": "pkgconfig(openssl)", "openssl": "pkgconfig(openssl)", "crypto": "pkgconfig(openssl)",
-    "clang": "clang-devel", "z": "pkgconfig(zlib)", "zstd": "pkgconfig(libzstd)", "lzma": "pkgconfig(liblzma)",
-    "bz2": "bzip2-devel", "sqlite3": "pkgconfig(sqlite3)", "git2": "pkgconfig(libgit2)", "curl": "pkgconfig(libcurl)",
-    "pq": "pkgconfig(libpq)", "dbus-1": "pkgconfig(dbus-1)", "udev": "pkgconfig(libudev)", "alsa": "pkgconfig(alsa)",
-    "sodium": "pkgconfig(libsodium)", "pcre2-8": "pkgconfig(libpcre2-8)", "fontconfig": "pkgconfig(fontconfig)",
-    "freetype": "pkgconfig(freetype2)", "gtk-3": "pkgconfig(gtk+-3.0)", "gtk-4": "pkgconfig(gtk4)",
-}
+NATIVE_FILE = Path(__file__).with_name("native.toml")
 
 
-# crates whose build.rs finds a toolchain on its own without a Cargo 'links' key -> (BuildRequires, environment)
-CRATE_NATIVE = {
-    "rocm-rs": (["rocm-hip-devel", "hipcc", "rocblas-devel", "rocsolver-devel", "rocfft-devel", "rocrand-devel",
-                 "rocsparse-devel", "miopen-devel"],
-                {"ROCM_PATH": "%{_prefix}"}),  # defaults to /opt/rocm; Fedora installs ROCm under /usr
-}
+def native_table(overlays: list[Path]) -> tuple[dict[str, str], dict[str, tuple[list[str], dict[str, str]]]]:
+    """The shipped native.toml with the overlay files applied key by key: [links] maps a Cargo 'links' value to a
+    BuildRequires, [crates.NAME] gives the requires and env of a crate that needs a toolchain without a links key.
+    An empty string or an empty entry in an overlay removes the shipped one."""
+    links: dict[str, str] = {}
+    crates: dict[str, tuple[list[str], dict[str, str]]] = {}
+    for path in [NATIVE_FILE, *overlays]:
+        try:
+            doc = tomllib.loads(path.read_text())
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            util.die(f"{path}: {e}")
+        links.update(doc.get("links", {}))
+        for crate, ent in doc.get("crates", {}).items():
+            crates[crate] = (list(ent.get("requires", [])), dict(ent.get("env", {})))
+    return {k: v for k, v in links.items() if v}, {k: v for k, v in crates.items() if v[0] or v[1]}
 
 
-def native_requires(manifest: Path, scope: str, feat: list[str] | None = None) -> tuple[list[str], list[str], dict[str, str]]:
+def native_requires(manifest: Path, scope: str, feat: list[str] | None = None,
+                    overlays: list[Path] | None = None) -> tuple[list[str], list[str], dict[str, str]]:
     """BuildRequires for the C libraries the linked -sys crates need, from their Cargo 'links' key, and the
     -sys crates whose library is unknown, and the environment the build needs. bindgen needs libclang. Only crates
     the build uses (cargo tree, with the feature arguments feat)."""
@@ -469,19 +472,20 @@ def native_requires(manifest: Path, scope: str, feat: list[str] | None = None) -
     used = {ln.split()[0] for ln in res.stdout.splitlines() if ln.strip()} if res.returncode == 0 else None
     meta = util.run(["cargo", "metadata", "--format-version", "1", "--locked", "--all-features", "--manifest-path", str(manifest)],
                     capture_output=True)  # resolver.cargo_metadata is --no-deps: no links of dependencies
+    links, crates = native_table(overlays or [])
     reqs: dict[str, None] = {}
     unknown: list[str] = []
     env: dict[str, str] = {}
     for p in json.loads(meta.stdout)["packages"] if meta.returncode == 0 else []:
         if used is not None and p["name"] not in used:
             continue
-        if p["name"] in CRATE_NATIVE:
-            reqs.update(dict.fromkeys(CRATE_NATIVE[p["name"]][0]))
-            env.update(CRATE_NATIVE[p["name"]][1])
+        if p["name"] in crates:
+            reqs.update(dict.fromkeys(crates[p["name"]][0]))
+            env.update(crates[p["name"]][1])
         elif p["name"] == "bindgen":
             reqs["clang-devel"] = None
-        elif p.get("links") in NATIVE_LINKS:
-            reqs[NATIVE_LINKS[p["links"]]] = None
+        elif p.get("links") in links:
+            reqs[links[p["links"]]] = None
         elif p["name"].endswith("-sys") and p.get("links") and p["name"] not in ("linux-raw-sys", "windows-sys"):
             unknown.append(f"{p['name']} (links {p['links']})")
     return list(reqs), sorted(unknown), env
@@ -755,7 +759,7 @@ def plan_builds(args, members: list[dict], bin_pkgs: list[str], name: str, versi
     return builds
 
 
-def make_trees(builds: list[Build], root: Path, members: list[dict], pkg_dir: Path, bin_pkgs: list[str], name: str, version: str, scope: str) -> str | None:
+def make_trees(builds: list[Build], overlays: list[Path], root: Path, members: list[dict], pkg_dir: Path, bin_pkgs: list[str], name: str, version: str, scope: str) -> str | None:
     """Write the patch of each distinct tree, one vendor tarball of the crates all trees share and one of each
     tree's own crates; the License of them all."""
     done: dict = {}
@@ -777,7 +781,7 @@ def make_trees(builds: list[Build], root: Path, members: list[dict], pkg_dir: Pa
                 util.info(f"   {b.name or 'main'}: pruned " + ", ".join(sorted(f"{k} of {p}" for p, k in b.drop)))
             elif b.drop:
                 tree = Path(tmp) / next(x.name or "main" for x in builds if x.drop == b.drop)
-            b.requires, b.unknown, b.env = native_requires(tree / "Cargo.toml", scope, regen.cargo_feature_flags(b.flags.split()))
+            b.requires, b.unknown, b.env = native_requires(tree / "Cargo.toml", scope, regen.cargo_feature_flags(b.flags.split()), overlays)
             lic = regen.license_summary(tree, regen.cargo_feature_flags(b.flags.split()), bin_pkgs)
             if lic:
                 lics += top_level_terms(lic)
@@ -843,10 +847,11 @@ def cmd_project(args) -> None:
     scope = " ".join(f"-p {p}" for p in bin_pkgs) if args.bin else "--workspace" if len(members) > 1 else ""
     util.info(f"== {name} {version}: {', '.join(sorted(bins))}")
     lic = regen.license_summary(manifest.parent, regen.cargo_feature_flags(flags.split()), bin_pkgs)
+    overlays = [*(args.native_table or []), *([root / config.NATIVE_FILE] if (root / config.NATIVE_FILE).is_file() else [])]
     builds = plan_builds(args, list(members.values()), bin_pkgs, name, version)
     if builds:
         pkg_dir.mkdir(parents=True, exist_ok=True)
-        lic = make_trees(builds, root, list(members.values()), pkg_dir, bin_pkgs, name, version, scope) or lic
+        lic = make_trees(builds, overlays, root, list(members.values()), pkg_dir, bin_pkgs, name, version, scope) or lic
     summary = args.summary or summary_of(first.get("description"))
     url = args.url or first.get("repository") or first.get("homepage")
     source_license = first.get("license")
@@ -880,7 +885,7 @@ def cmd_project(args) -> None:
         native = [r for b in builds for r in b.requires]
         native_unknown = sorted({u for b in builds for u in b.unknown})
     elif args.vendor:
-        native, native_unknown, env = native_requires(manifest, scope, regen.cargo_feature_flags(flags.split()))
+        native, native_unknown, env = native_requires(manifest, scope, regen.cargo_feature_flags(flags.split()), overlays)
     else:
         native, native_unknown = [], []
     native = list(dict.fromkeys([*native, *(args.build_requires or [])]))
