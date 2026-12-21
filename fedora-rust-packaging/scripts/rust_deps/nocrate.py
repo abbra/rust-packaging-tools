@@ -1,0 +1,485 @@
+"""rust-deps project: a spec for a Rust project that is not packaged as a crate.
+
+Fedora's guidelines ("Non-crate Rust projects") cover applications and
+workspaces that are built from the upstream source instead of a crates.io
+package: the source package is named after the project (no rust- prefix), it
+ships no -devel subpackage and no crate() Provides, installs the executables
+by hand, and keeps the licenses of the linked crates in LICENSE.dependencies.
+Dependencies come from the system crates (dynamic BuildRequires) or, as a last
+resort, from a vendor tarball with a bundled(crate()) manifest.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import os
+import re
+import tempfile
+import tomllib
+
+from . import config
+from . import fedora
+from . import regen
+from . import resolver
+from . import util
+
+LICENSE_NOTE = "# LICENSE.dependencies contains a full license breakdown"
+
+
+def feature_flags(all_features: bool, no_default: bool, features: list[str]) -> str:
+    """The -a / -n / -f arguments every %cargo_* macro of the spec gets (same set, or the licenses differ)."""
+    flags = [f for f, on in (("-a", all_features), ("-n", no_default)) if on]
+    if features:
+        flags.append(f"-f {','.join(features)}")
+    return "".join(f" {f}" for f in flags)
+
+
+def top_level_terms(expr: str) -> list[str]:
+    """Split an SPDX expression at the AND operators outside parentheses."""
+    terms, depth, cur = [], 0, []
+    for word in expr.split(" "):
+        if word == "AND" and depth == 0:
+            terms.append(" ".join(cur))
+            cur = []
+            continue
+        depth += word.count("(") - word.count(")")
+        cur.append(word)
+    return terms + [" ".join(cur)]
+
+
+def summary_of(description: str | None) -> str | None:
+    """A Summary: the first sentence of the description, 80 characters at most, no trailing period."""
+    if not description:
+        return None
+    first = re.split(r"(?<=\.)\s|\n", description.strip(), maxsplit=1)[0].rstrip(".").strip()
+    return first if first and len(first) <= 80 else None
+
+
+SERVER_RE = re.compile(r"server|daemon|gateway|relay")
+TOOLS_RE = re.compile(r"ctl$|admin|tool|util|bench|gen$|keygen|check")
+PRUNE = {".git", "target", "vendor", "node_modules", "examples", "example", "legacy", "tests", "test"}  # not shipped
+# file name pattern -> (kind, what it is)
+DELIVERABLE_KINDS = (
+    (re.compile(r"\.(service|socket|timer)$"), "unit", "systemd unit"),
+    (re.compile(r"(\.sysusers|^sysusers\.conf)$"), "sysusers", "sysusers.d file"),
+    (re.compile(r"(\.tmpfiles|^tmpfiles\.conf)$"), "tmpfiles", "tmpfiles.d file"),
+    (re.compile(r"\.desktop$"), "desktop", "desktop entry (needs desktop-file-validate; likely a GUI subpackage)"),
+    (re.compile(r"\.(te|fc)$"), "selinux", "SELinux policy source (needs selinux-policy-devel and scriptlets)"),
+    (re.compile(r"\.(toml|conf|ini|yaml|json)\.example$"), "config", "sample configuration (%config(noreplace) under /etc)"),
+    (re.compile(r"\.[1-8]$"), "man", "man page"),
+    (re.compile(r"^(book\.toml|mkdocs\.yml)$"), "docs", "documentation source"),
+)
+
+
+@dataclass
+class Group:
+    """One binary package of the proposed layout: the main one has suffix ''."""
+
+    suffix: str
+    summary: str
+    bins: list[str] = field(default_factory=list)
+    units: list[str] = field(default_factory=list)  # source paths, relative to the project root
+    sysusers: str | None = None
+    tmpfiles: str | None = None
+
+
+def classify_bin(name: str) -> str:
+    return "server" if SERVER_RE.search(name) else "tools" if TOOLS_RE.search(name) else "main"
+
+
+def deliverables(root: Path, packages: list[dict]) -> dict[str, list[str]]:
+    """What the source tree ships besides what 'cargo build' of the executables gives:
+    kind -> paths relative to root (the build-system kinds from Cargo metadata, files by name)."""
+    found: dict[str, list[str]] = {}
+    for p in packages:
+        for t in p["targets"]:
+            for k in ("cdylib", "staticlib", "dylib"):
+                if k in t["kind"]:
+                    found.setdefault("library", []).append(f"{t['name']} ({k}, package {p['name']})")
+    for base, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in PRUNE and not d.startswith("."))
+        rel = Path(base).relative_to(root)
+        for n in sorted(names):
+            for rx, kind, _ in DELIVERABLE_KINDS:
+                if rx.search(n):
+                    found.setdefault(kind, []).append(str(rel / n))
+                    break
+            else:
+                if n == "CMakeLists.txt" and rel != Path("."):
+                    found.setdefault("cmake", []).append(str(rel))
+                elif n in ("pyproject.toml", "setup.py") and rel != Path("."):
+                    found.setdefault("python", []).append(str(rel))
+    return found
+
+
+def describe(kind: str) -> str:
+    kinds = {k: w for _, k, w in DELIVERABLE_KINDS}
+    return kinds.get(kind) or {
+        "library": "library target (a cdylib/staticlib is not installed by cargo install)",
+        "cmake": "CMake project (needs its own %cmake build and BuildRequires)",
+        "python": "Python project (see 'Python extension modules')",
+    }[kind]
+
+
+def deliverables_comment(bins: dict[str, str], found: dict[str, list[str]]) -> list[str]:
+    """The spec comment that tells the packager what the source tree ships."""
+    out = ["# Deliverables found in the source tree: review, then decide the subpackages (rust-deps project --split)"]
+    for b, pkg in sorted(bins.items()):
+        out.append(f"#   executable   {b} (package {pkg}; looks like a {classify_bin(b)} program)")
+    for kind, paths in found.items():
+        for path in paths:
+            out.append(f"#   {kind:<12} {path}: {describe(kind)}")
+    return out
+
+
+def propose_layout(name: str, summary: str, bins: dict[str, str], found: dict[str, list[str]]) -> list[Group]:
+    """Main (clients), -server (daemons plus their units/sysusers/tmpfiles) and -tools."""
+    groups = {"main": Group("", summary)}
+    for b in sorted(bins):
+        kind = classify_bin(b)
+        groups.setdefault(
+            kind, Group(f"-{kind}", f"{'Server' if kind == 'server' else 'Tools'} of {name}")
+        ).bins.append(b)
+    if found.get("unit") or found.get("sysusers") or found.get("tmpfiles"):
+        server = groups.setdefault("server", Group("-server", f"Server of {name}"))
+        units = found.get("unit", [])
+        # the daemon's units; with none named like one, every unit; one file name once
+        units = [u for u in units if SERVER_RE.search(Path(u).name)] or units
+        server.units = list({Path(u).name: u for u in units}.values())
+        server.sysusers = (found.get("sysusers") or [None])[0]
+        server.tmpfiles = (found.get("tmpfiles") or [None])[0]
+    return [groups[k] for k in ("main", "server", "tools") if k in groups]
+
+
+def render_group(g: Group, split: bool) -> tuple[list[str], list[str], list[str], list[str]]:
+    """(package section, %install lines, %files lines, scriptlets) of one group."""
+    install = [f"install -Dpm 0755 target/rpm/{b} -t %{{buildroot}}%{{_bindir}}" for b in g.bins]
+    files = [f"%{{_bindir}}/{b}" for b in g.bins]
+    for u in g.units:
+        install.append(f"install -Dpm 0644 {u} -t %{{buildroot}}%{{_unitdir}}")
+        files.append(f"%{{_unitdir}}/{Path(u).name}")
+    if g.sysusers:
+        install.append(f"%sysusers_create_package %{{name}} {g.sysusers}")
+        files.append("%{_sysusersdir}/%{name}.conf")
+    if g.tmpfiles:
+        install.append(f"%tmpfiles_create_package %{{name}} {g.tmpfiles}")
+        files.append("%{_tmpfilesdir}/%{name}.conf")
+    if not g.suffix:
+        return [], install, files, []
+    sfx = g.suffix.removeprefix("-")
+    section = [
+        f"%package {sfx}",
+        f"Summary:        {g.summary}",
+        "Requires:       %{name}%{?_isa} = %{version}-%{release}",
+        *(["%{?systemd_requires}"] if g.units else []),
+        "",
+        f"%description {sfx}",
+        f"{g.summary}." + (f" Executables: {', '.join(g.bins)}." if g.bins else ""),
+        "",
+    ]
+    units = " ".join(Path(u).name for u in g.units)
+    scriptlets = (
+        [f"%post {sfx}", f"%systemd_post {units}", "", f"%preun {sfx}", f"%systemd_preun {units}", "",
+         f"%postun {sfx}", f"%systemd_postun_with_restart {units}", ""]
+        if g.units
+        else []
+    )
+    return section, install, files, scriptlets
+
+
+@dataclass
+class CMakeSub:
+    """What a CMake subproject asks of the spec, read from its CMakeLists.txt."""
+
+    dir: str
+    requires: list[str] = field(default_factory=list)  # BuildRequires lines
+    options: list[str] = field(default_factory=list)  # "NAME (default): description"
+    installs: list[str] = field(default_factory=list)  # "target -> %{_libdir}/dir"
+    hints: list[str] = field(default_factory=list)  # find_package() calls that need a decision
+    tests: bool = False
+
+
+CMAKE_DIRS = {"LIBDIR": "%{_libdir}", "BINDIR": "%{_bindir}", "SBINDIR": "%{_sbindir}", "LIBEXECDIR": "%{_libexecdir}",
+              "DATADIR": "%{_datadir}", "SYSCONFDIR": "%{_sysconfdir}", "INCLUDEDIR": "%{_includedir}"}
+
+
+def cmake_info(root: Path, rel: str) -> CMakeSub:
+    """BuildRequires, options and install destinations of root/rel/CMakeLists.txt (comments stripped)."""
+    text = re.sub(r"#.*", "", (root / rel / "CMakeLists.txt").read_text())
+    reqs = {"cmake"}
+    m = re.search(r"\bproject\s*\(([^)]*)\)", text, re.I)
+    langs = set(re.findall(r"\b(C|CXX)\b", m.group(1))) if m else set()
+    reqs |= {"gcc-c++" if lang == "CXX" else "gcc" for lang in langs or {"C"}}
+    for args in re.findall(r"pkg_check_modules\s*\(([^)]*)\)", text, re.I):
+        for tok in args.split()[1:]:  # the first word is the variable prefix
+            if tok not in ("REQUIRED", "QUIET", "IMPORTED_TARGET", "GLOBAL", "NO_CMAKE_PATH", "NO_CMAKE_ENVIRONMENT_PATH"):
+                reqs.add(f"pkgconfig({re.split(r'[<>=]', tok)[0]})")
+    hints = sorted({p for p in re.findall(r"find_package\s*\(\s*(\w+)", text, re.I) if p != "PkgConfig"})
+    options = [f"-D{n}={d}  {desc}" for n, desc, d in re.findall(r'option\s*\(\s*(\w+)\s+"([^"]*)"\s+(\w+)', text, re.I)]
+    dirs = {}  # variable -> destination macro
+    for var, kind, tail in re.findall(r'set\s*\(\s*(\w+)\s+"\$\{CMAKE_INSTALL_(\w+)\}([^"]*)"', text):
+        dirs[var] = CMAKE_DIRS.get(kind, f"CMAKE_INSTALL_{kind}") + tail
+    installs = []
+    for tgts, dest in re.findall(r"install\s*\(\s*TARGETS\s+(.*?)\bDESTINATION\s+\"?([^\s\")]+)", text, re.S | re.I):
+        var = re.fullmatch(r"\$\{(\w+)\}", dest)
+        where = dirs.get(var.group(1), dest) if var else dest
+        installs += [f"{t} -> {where}" for t in tgts.split() if t not in ("LIBRARY", "RUNTIME", "ARCHIVE", "EXPORT", "FRAMEWORK", "BUNDLE", "PUBLIC_HEADER")]
+    tests = bool(re.search(r"\b(enable_testing|add_test)\s*\(", text, re.I))
+    return CMakeSub(rel, sorted(reqs), options, installs, hints, tests)
+
+
+def render_spec(
+    *,
+    name: str,
+    version: str,
+    summary: str,
+    description: str,
+    source_license: str,
+    license_summary: str,
+    url: str,
+    source: str,
+    bins: list[str],
+    license_files: list[str],
+    doc_files: list[str],
+    flags: str = "",
+    vendor: bool = False,
+    locked: bool = False,
+    scope: str = "",
+    system_crates: bool = False,
+    comment: list[str] | None = None,
+    groups: list[Group] | None = None,
+    cmake: CMakeSub | None = None,
+) -> str:
+    lic = " AND\n    ".join(top_level_terms(license_summary))
+    groups = groups or [Group("", summary, bins=list(bins))]
+    split = len(groups) > 1
+    rendered = [render_group(g, split) for g in groups]
+    units = any(g.units for g in groups)
+    args = f" -- {scope}" if scope else ""
+    lines = [
+        *(["# --locked: build exactly the versions of Cargo.lock",
+           "%global __cargo_common_opts %{?_smp_mflags} --locked", ""] if locked else []),
+        f"Name:           {name}",
+        f"Version:        {version}",
+        "Release:        %autorelease",
+        f"Summary:        {summary}",
+        "",
+        f"SourceLicense:  {source_license}",
+        f"# the licenses of the crates linked into the executables, as %%cargo_license_summary reports them",
+        f"License:        %{{shrink:\n    {lic}\n}}",
+        LICENSE_NOTE,
+        "",
+        f"URL:            {url}",
+        f"Source:         {source}",
+        *(["Source1:        %{name}-%{version}-vendor.tar.xz"] if vendor else []),
+        *(["# crates Fedora ships at the exact locked version (rust-deps project writes it)",
+           "Source10:       system-crates.txt"] if system_crates else []),
+        "",
+        "ExclusiveArch:  %{rust_arches}",
+        "",
+        "BuildRequires:  cargo-rpm-macros",
+        *(["BuildRequires:  systemd-rpm-macros"] if units else []),
+        *(f"BuildRequires:  {r}" for r in (cmake.requires if cmake else [])),
+        "",
+        "%description",
+        description,
+        "",
+        *(comment + [""] if comment else []),
+        *(x for sec, _, _, _ in rendered for x in sec),
+        "%prep",
+        "%autosetup -p1" + (" -a1" if vendor else ""),
+        "%cargo_prep" + (" -v vendor" if vendor else ""),
+        *(["# brp-mangle-shebangs aborts on +x scripts in vendored crates",
+           "find vendor/ -type f -exec chmod -x {} \\;"] if vendor else []),
+        "",
+    ]
+    if not vendor:  # vendored crates need no BuildRequires, and the macro must not be used
+        lines += ["%generate_buildrequires", f"%cargo_generate_buildrequires -t{flags}", ""]
+    elif system_crates:
+        lines += [
+            "%generate_buildrequires",
+            "%if 0%{?fedora}",
+            "# the crates Fedora ships stop being bundled(crate()); vendor/ stays the fallback",
+            "while read -r _name _ver _cksum; do echo \"crate($_name)\"; done < %{SOURCE10}",
+            "%endif",
+            "",
+        ]
+    lines += [
+        "%build",
+        f"%cargo_build{flags}{args}",
+        f"%{{cargo_license_summary{flags}}}",
+        f"%{{cargo_license{flags}}} > LICENSE.dependencies",
+    ]
+    if cmake:
+        lines += [
+            f"# the CMake subproject {cmake.dir}",
+            *(f"#   option {o}" for o in cmake.options),
+            *(f"#   find_package({h}): BuildRequires and -D arguments need a decision" for h in cmake.hints),
+            f"%cmake -S {cmake.dir}",
+            "%cmake_build",
+        ]
+    if vendor:
+        lines += [
+            "%cargo_vendor_manifest",
+            "# bundled(crate()) only for what the executables link (no dev-dependencies, no other platforms)",
+            f"cargo tree {scope or '--workspace'} --locked -e normal,build --prefix none \\",
+            "    | awk 'NF>=2 && $2 ~ /^v[0-9]/ { print $1 \" \" $2 }' | sort -u > cargo-linked.txt",
+            "awk 'NR==FNR { keep[$1 \" \" $2] = 1; next } ($1 \" \" $2) in keep' \\",
+            "    cargo-linked.txt cargo-vendor.txt > cargo-vendor.txt.filtered",
+            "mv -f cargo-vendor.txt.filtered cargo-vendor.txt && rm -f cargo-linked.txt",
+        ]
+        if system_crates:
+            lines += [
+                "# not bundled where this buildroot ships the crate at the locked version",
+                "while read -r _name _ver _cksum; do",
+                "    if [ -d \"%{cargo_registry}/${_name}-${_ver}\" ]; then",
+                "        sed -i \"/^${_name} v${_ver}\\$/d\" cargo-vendor.txt",
+                "    fi",
+                "done < %{SOURCE10}",
+            ]
+    lines += ["", "%install", *(x for _, ins, _, _ in rendered for x in ins), *(["%cmake_install"] if cmake else []),
+              "", "%check", f"%cargo_test{flags}{args}", *(["%ctest"] if cmake and cmake.tests else []), ""]
+    for g, (_, _, files, _) in zip(groups, rendered):
+        lines += [
+            "%files" + (f" {g.suffix.removeprefix('-')}" if g.suffix else ""),
+            *(f"%license {f}" for f in license_files),
+            "%license LICENSE.dependencies",
+            *(["%license cargo-vendor.txt"] if vendor else []),
+            *(f"%doc {f}" for f in doc_files if not g.suffix),
+            *files,
+            *(["# FIXME: list what %cmake_install ships (install() in CMakeLists.txt):",
+               *(f"#   {i}" for i in cmake.installs or ["(nothing found)"])] if cmake and g is groups[0] else []),
+            "",
+        ]
+    for _, _, _, sc in rendered:
+        lines += sc
+    lines += ["%changelog", "%autochangelog", ""]
+    return "\n".join(lines)
+
+
+def system_crates_manifest(root: Path, refresh: bool, target: str | None) -> list[str]:
+    """'name version checksum' of the crates of Cargo.lock that Fedora ships at exactly that version."""
+    lock = root / "Cargo.lock"
+    if not lock.is_file():
+        return []
+    index = fedora.fedora_index(refresh, target)
+    pkgs = tomllib.loads(lock.read_text()).get("package", [])
+    return sorted(
+        f"{p['name']} {p['version']} {p.get('checksum', '')}".rstrip()
+        for p in pkgs
+        if str(p.get("source", "")).startswith("registry+") and p["version"] in index.crates.get(p["name"], {})
+    )
+
+
+def make_vendor_tarball(manifest: Path, dest: Path) -> None:
+    """cargo vendor into a vendor/ directory, packed as dest (vendor/ at the top level)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        res = util.run(
+            ["cargo", "vendor", "--manifest-path", str(manifest), str(Path(tmp) / "vendor")],
+            capture_output=True,
+        )
+        if res.returncode:
+            util.die(f"cargo vendor failed:\n{res.stderr}")
+        res = util.run(["tar", "-C", tmp, "-cJf", str(dest), "vendor"], capture_output=True)
+        if res.returncode:
+            util.die(f"tar failed:\n{res.stderr}")
+
+
+def cmd_project(args) -> None:
+    manifest = resolver.manifest_file(args.project)
+    meta = resolver.cargo_metadata(manifest)
+    root = resolver.workspace_root(manifest)
+    members = {Path(p["manifest_path"]).resolve(): p for p in meta["packages"]}
+    top = members.get((root / "Cargo.toml").resolve())  # None for a virtual workspace
+    bins = {  # bin name -> its package
+        t["name"]: p
+        for p in members.values()
+        for t in p["targets"]
+        if "bin" in t["kind"] and (not args.bin or t["name"] in args.bin)
+    }
+    if not bins:
+        util.die(f"{root}: no executable targets" + (f" named {', '.join(args.bin)}" if args.bin else "")
+                 + "; a library-only project is packaged as crates (rust-deps init)")
+    first = top or next(iter(bins.values()))
+    name = args.name or (top or {}).get("name") or root.name
+    if name.startswith("rust-"):
+        util.die(f"{name}: a non-crate project must not use the rust- prefix (--name)")
+    version = args.version or first["version"]
+    pkg_dir = args.root / name
+    spec_path = pkg_dir / f"{name}.spec"
+    if spec_path.exists() and not args.force:
+        util.die(f"{spec_path} exists (--force overwrites it)")
+
+    flags = feature_flags(args.all_features, args.no_default_features, args.features or [])
+    bin_pkgs = sorted({p["name"] for p in bins.values()})
+    # one package builds as is; several need --workspace, or -p for the packages of the chosen executables
+    scope = " ".join(f"-p {p}" for p in bin_pkgs) if args.bin else "--workspace" if len(members) > 1 else ""
+    util.info(f"== {name} {version}: {', '.join(sorted(bins))}")
+    lic = regen.license_summary(manifest.parent, regen.cargo_feature_flags(flags.split()), bin_pkgs)
+    summary = args.summary or summary_of(first.get("description"))
+    url = args.url or first.get("repository") or first.get("homepage")
+    source_license = first.get("license")
+    for what, val, hint in (
+        ("Summary", summary, "--summary"),
+        ("URL", url, "--url"),
+        ("SourceLicense", source_license, "the project's package.license"),
+        ("License", lic, "run %cargo_license_summary in a build and paste it"),
+    ):
+        if not val:
+            util.action(f"{name}: no {what} could be determined ({hint}); the spec has FIXME there")
+    files = sorted(f.name for f in root.iterdir() if f.is_file())
+    found = deliverables(root, list(members.values()))
+    bin_to_pkg = {b: p["name"] for b, p in bins.items()}
+    groups = propose_layout(name, summary or "FIXME", bin_to_pkg, found) if args.split else None
+    cmake = None
+    if args.cmake:
+        if not (root / args.cmake / "CMakeLists.txt").is_file():
+            util.die(f"{root / args.cmake}: no CMakeLists.txt (--cmake takes a directory of the project)")
+        cmake = cmake_info(root, args.cmake)
+    system = system_crates_manifest(root, args.refresh, args.target) if args.vendor else []
+    spec = render_spec(
+        name=name,
+        version=version,
+        summary=summary or "FIXME",
+        description=(first.get("description") or "FIXME").strip(),
+        source_license=source_license or "FIXME",
+        license_summary=lic or "FIXME",
+        url=url or "FIXME",
+        source=args.source or "%{url}/archive/v%{version}/%{name}-%{version}.tar.gz",
+        bins=sorted(bins),
+        license_files=[f for f in files if config.LICENSE_RE.match(f)] or ["FIXME"],
+        doc_files=[f for f in files if re.match(r"README", f, re.I)],
+        flags=flags,
+        vendor=args.vendor,
+        locked=(root / "Cargo.lock").is_file(),
+        scope=scope,
+        system_crates=bool(system),
+        comment=deliverables_comment(bin_to_pkg, found),
+        groups=groups,
+        cmake=cmake,
+    )
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    spec_path.write_text(spec)
+    util.info(f"   wrote {spec_path}")
+    if system:
+        (pkg_dir / "system-crates.txt").write_text("\n".join(system) + "\n")
+        util.info(f"   wrote system-crates.txt: {len(system)} crates Fedora ships at the locked version")
+    if args.vendor:
+        tarball = pkg_dir / f"{name}-{version}-vendor.tar.xz"
+        make_vendor_tarball(manifest, tarball)
+        util.info(f"   wrote {tarball}")
+        util.action(
+            f"{name}: vendored crates are bundled: justify it in the review; the package ships no -devel, "
+            "and %cargo_vendor_manifest provides the bundled(crate()) Provides"
+        )
+    else:
+        util.info(f"   dependencies: 'rust-deps workspace {root}' says which crates Fedora lacks")
+    if cmake:
+        util.action(f"{name}: list the files of {cmake.dir} in %files, and check its BuildRequires and options")
+    elif found.get("cmake"):
+        util.info(f"   CMake subprojects: {', '.join(found['cmake'])} (--cmake DIR builds one)")
+    if args.split:
+        util.action(f"{name}: review the proposed subpackages in {spec_path.name} (descriptions, Requires, what each ships)")
+    if not args.source:
+        util.action(f"{name}: check Source ({spec_path.name}); the default is a forge archive of tag v{version}")

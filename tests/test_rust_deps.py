@@ -219,6 +219,27 @@ def test_check_cfg_not_added_without_dropped_features():
     assert "unexpected_cfgs" not in edit({"drop-features": ["no-such-feature"]})["lints"]["rust"]
 
 
+def test_drop_release_profile_removes_every_release_table():
+    text = CARGO_TOML + '\n[profile.release]\nlto = true\n\n[profile.release.package.zmij]\nopt-level = 3\n\n[profile.dev]\nopt-level = 1\n'
+    t = edit({"drop-release-profile": True}, text)
+    assert "release" not in t["profile"] and t["profile"]["dev"] == {"opt-level": 1}
+
+
+def test_set_license_replaces_license_file():
+    text = CARGO_TOML.replace('version = "1.0.0"\n', 'version = "1.0.0"\nlicense-file = "LICENSE"\n', 1)
+    pkg = edit({"set-license": "MIT OR Apache-2.0"}, text)["package"]
+    assert pkg["license"] == "MIT OR Apache-2.0" and "license-file" not in pkg
+
+
+def test_metadata_issues():
+    must, should = rd.regen.metadata_issues(tomllib.loads(
+        '[package]\nname = "d"\nlicense-file = "L"\n[profile.release]\nlto = true\n'
+        '[features]\nnightly = []\nunstable-api = []\nstd = []\n'))
+    assert len(must) == 2 and "drop-release-profile" in must[0] and "set-license" in must[1]
+    assert len(should) == 1 and "nightly, unstable-api" in should[0]
+    assert rd.regen.metadata_issues(tomllib.loads('[package]\nname = "d"\nlicense = "MIT"\n[features]\nstd = []\n')) == ([], [])
+
+
 def test_describe_edits_mentions_check_cfg():
     comments = rd.edits.describe_edits({"drop-features": ["magnus"]})
     assert rd.edits.CHECK_CFG_COMMENT in comments
@@ -715,6 +736,7 @@ def test_vendor_audit_drops_only_replaced_and_satisfying_crates(tmp_path, monkey
     assert "KEEP      feat 1.0.0" in out and "not the features the workspace asks for" in out
     assert "KEEP      unused 0.1.0" in out and "nothing in the workspace asks for it" in out
     assert "1 of the 4 vendored crates can be dropped" in out
+    assert "bundled(crate(...)) Provides" in out and "%cargo_vendor_manifest" in out
 
 
 def test_parse_workspace_output_rows():
@@ -3623,3 +3645,113 @@ def test_review_close_and_close_review_tui_stage(tmp_path, monkeypatch, capsys):
 
 
 
+
+
+# ─── non-crate projects ─────────────────────────────────────────────────────
+
+def project_args(root: Path, project: Path, **kw):
+    import argparse
+    d = dict(project=project, root=root, name=None, version=None, summary=None, url=None, source=None,
+             bin=None, all_features=False, no_default_features=False, features=None, vendor=False, force=False,
+             split=False, target=None, refresh=False, cmake=None)
+    return argparse.Namespace(**{**d, **kw})
+
+
+def test_project_spec_follows_the_non_crate_template(tmp_path, capsys):
+    src = tmp_path / "src" / "my-tool"
+    (src / "src").mkdir(parents=True)
+    (src / "Cargo.toml").write_text('[package]\nname = "my-tool"\nversion = "1.2.3"\nedition = "2021"\n'
+                                    'license = "MIT"\ndescription = "A tool. It does things."\n'
+                                    'repository = "https://forge.example/me/my-tool"\n[features]\nx = []\n')
+    (src / "src/main.rs").write_text("fn main() {}\n")
+    (src / "LICENSE").write_text("MIT\n")
+    (src / "README.md").write_text("hi\n")
+    root = tmp_path / "root"
+    root.mkdir()
+    rd.nocrate.cmd_project(project_args(root, src, features=["x"]))
+    spec = (root / "my-tool" / "my-tool.spec").read_text()
+    assert "Name:           my-tool" in spec and "Summary:        A tool" in spec
+    assert "SourceLicense:  MIT" in spec and "License:        %{shrink:\n    MIT\n}" in spec
+    assert "%cargo_generate_buildrequires -t -f x" in spec and "%cargo_vendor_manifest" not in spec
+    assert "%{cargo_license_summary -f x}" in spec and "%{cargo_license -f x} > LICENSE.dependencies" in spec
+    assert "install -Dpm 0755 target/rpm/my-tool -t %{buildroot}%{_bindir}" in spec
+    assert "%cargo_install" not in spec and "-devel" not in spec and "crate(" not in spec
+    assert "%license LICENSE\n%license LICENSE.dependencies\n%doc README.md\n%{_bindir}/my-tool" in spec
+    with pytest.raises(SystemExit):  # no silent overwrite
+        rd.nocrate.cmd_project(project_args(root, src))
+    with pytest.raises(SystemExit):  # the rust- prefix is for crates
+        rd.nocrate.cmd_project(project_args(root, src, name="rust-my-tool"))
+
+
+def test_top_level_terms_keep_nested_conjunctions_whole():
+    assert rd.nocrate.top_level_terms("MIT AND ((MIT OR Apache-2.0) AND Unicode-3.0) AND (A OR B)") == [
+        "MIT", "((MIT OR Apache-2.0) AND Unicode-3.0)", "(A OR B)"]
+
+
+def test_vendored_spec_uses_the_vendor_manifest():
+    spec = rd.nocrate.render_spec(name="t", version="1", summary="s", description="d", source_license="MIT",
+                                  license_summary="MIT AND Apache-2.0", url="u", source="src", bins=["t"],
+                                  license_files=["LICENSE"], doc_files=[], vendor=True)
+    assert "%autosetup -p1 -a1\n%cargo_prep -v vendor" in spec
+    assert "%cargo_generate_buildrequires" not in spec
+    assert "%cargo_build\n%{cargo_license_summary}" in spec and "%cargo_vendor_manifest" in spec
+    assert "%license cargo-vendor.txt" in spec and "Source1:        %{name}-%{version}-vendor.tar.xz" in spec
+
+
+def test_deliverables_and_proposed_layout(tmp_path):
+    for f in ("contrib/x-server.service", "contrib/x.sysusers", "contrib/x.tmpfiles", "contrib/x.toml.example",
+              "contrib/examples/y/x-client.service", "desktop/x.desktop", "nm/CMakeLists.txt"):
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text("")
+    found = rd.nocrate.deliverables(tmp_path, [{"name": "p", "targets": [{"name": "l", "kind": ["cdylib"]}]}])
+    assert found["unit"] == ["contrib/x-server.service"]  # examples/ is not shipped
+    assert found["cmake"] == ["nm"] and found["library"] == ["l (cdylib, package p)"]
+    groups = rd.nocrate.propose_layout("x", "S", {"x": "p", "xctl": "p", "x-daemon": "p"}, found)
+    by = {g.suffix: g for g in groups}
+    assert by[""].bins == ["x"] and by["-tools"].bins == ["xctl"]
+    assert by["-server"].bins == ["x-daemon"] and by["-server"].units == ["contrib/x-server.service"]
+    assert by["-server"].sysusers == "contrib/x.sysusers"
+
+
+def test_split_spec_has_subpackages_scriptlets_and_flags():
+    groups = [rd.nocrate.Group("", "S", bins=["x"]),
+              rd.nocrate.Group("-server", "Srv", bins=["xd"], units=["c/xd.service"], sysusers="c/x.sysusers")]
+    spec = rd.nocrate.render_spec(name="x", version="1", summary="S", description="d", source_license="MIT",
+                                  license_summary="MIT", url="u", source="s", bins=["x", "xd"],
+                                  license_files=["LICENSE"], doc_files=[], locked=True, scope="--workspace",
+                                  groups=groups)
+    assert "ExclusiveArch:  %{rust_arches}" in spec and "--locked" in spec
+    assert "%cargo_build -- --workspace" in spec and "%cargo_test -- --workspace" in spec
+    assert "%package server\nSummary:        Srv\nRequires:       %{name}%{?_isa} = %{version}-%{release}" in spec
+    assert "%files server\n%license LICENSE\n%license LICENSE.dependencies\n%{_bindir}/xd\n%{_unitdir}/xd.service" in spec
+    assert "%sysusers_create_package %{name} c/x.sysusers" in spec and "%systemd_post xd.service" in spec
+    assert "BuildRequires:  systemd-rpm-macros" in spec
+
+
+def test_vendored_spec_filters_system_crates():
+    spec = rd.nocrate.render_spec(name="t", version="1", summary="s", description="d", source_license="MIT",
+                                  license_summary="MIT", url="u", source="src", bins=["t"],
+                                  license_files=["LICENSE"], doc_files=[], vendor=True, system_crates=True)
+    assert "Source10:       system-crates.txt" in spec and "chmod -x" in spec
+    assert 'echo "crate($_name)"' in spec and "cargo tree --workspace --locked" in spec
+    assert "sed -i" in spec and "%cargo_vendor_manifest" in spec
+
+
+def test_cmake_info_reads_requires_options_and_install_destinations(tmp_path):
+    d = tmp_path / "plug"
+    d.mkdir()
+    (d / "CMakeLists.txt").write_text(
+        'project(p C)\n# pkg_check_modules(NO REQUIRED nope)\nfind_package(PkgConfig REQUIRED)\nfind_package(OpenSSL)\n'
+        'option(WITH_GUI "Build the GUI" ON)\npkg_check_modules(NM REQUIRED IMPORTED_TARGET libnm>=1.2)\n'
+        'set(PLUG_DIR "${CMAKE_INSTALL_LIBDIR}/NetworkManager" CACHE PATH "d")\n'
+        'install(TARGETS plugin LIBRARY DESTINATION "${PLUG_DIR}")\nadd_test(NAME t COMMAND t)\n')
+    c = rd.nocrate.cmake_info(tmp_path, "plug")
+    assert c.requires == ["cmake", "gcc", "pkgconfig(libnm)"] and c.hints == ["OpenSSL"] and c.tests
+    assert c.options == ["-DWITH_GUI=ON  Build the GUI"]
+    assert c.installs == ["plugin -> %{_libdir}/NetworkManager"]
+    spec = rd.nocrate.render_spec(name="t", version="1", summary="s", description="d", source_license="MIT",
+                                  license_summary="MIT", url="u", source="src", bins=["t"],
+                                  license_files=["LICENSE"], doc_files=[], cmake=c)
+    assert "BuildRequires:  pkgconfig(libnm)" in spec and "%cmake -S plug\n%cmake_build" in spec
+    assert "%install\ninstall -Dpm 0755 target/rpm/t -t %{buildroot}%{_bindir}\n%cmake_install" in spec
+    assert "%ctest" in spec and "#   plugin -> %{_libdir}/NetworkManager" in spec

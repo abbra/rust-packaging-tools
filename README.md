@@ -174,6 +174,8 @@ rust-deps resolve jsonschema@0.28                   # pin a version requirement
 rust-deps resolve -r rhel+epel-10-x86_64 jsonschema # check against RHEL/EPEL instead of the host
 rust-deps workspace ~/src/myproject                 # a Rust workspace: what it needs, and where from;
                                                      # what Fedora ships must not be vendored
+rust-deps project ~/src/myproject                   # a spec for a non-crate project (application, workspace):
+                                                     # no rust- prefix, LICENSE.dependencies; --vendor as a last resort
 ```
 
 #### 2. Create the packages
