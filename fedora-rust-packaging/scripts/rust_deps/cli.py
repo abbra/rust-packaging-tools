@@ -124,6 +124,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="also build this CMake subproject of the tree (%%cmake, %%cmake_build, %%cmake_install, %%ctest); "
         "BuildRequires come from its pkg_check_modules() calls",
     )
+    sp.add_argument(
+        "--variant",
+        action="append",
+        metavar="NAME[=-n,F,G]",
+        help="with --vendor: an extra build with these features (default: the feature NAME; -n: no default features), "
+        "shipped as subpackage -NAME with executables NAME-VARIANT. It builds from its own tree whose optional Git "
+        "dependencies not enabled are pruned, with its own vendor tarball (repeatable)",
+    )
     sp.add_argument("-r", "--chroot", dest="target", metavar="CHROOT", help="with --vendor: Fedora crates of this chroot, not the host's")
     sp.add_argument("--refresh", action="store_true", help="refresh the cached Fedora crate list")
     sp.add_argument("--force", action="store_true", help="overwrite an existing spec")
