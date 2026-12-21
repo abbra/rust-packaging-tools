@@ -173,6 +173,7 @@ graph at `regen`.
 | command | purpose |
 |---|---|
 | `resolve CRATE[@REQ]… [--manifest Cargo.toml] [--local-root DIR]… [-r CHROOT] [--json]` | Recursively list crates to package. **NEW** = not in Fedora. **UPDATE** = Fedora has other versions. **FEATURES** = Fedora's package lacks a requested feature. Also lists optional and dev dependencies that Fedora lacks — a manifest's own optional dependencies appear as **OPTIONAL**, naming the feature that would need them. With `-r CHROOT`, checks against that COPR/mock target's crates (e.g. `fedora-44-x86_64`, `rhel+epel-10-x86_64`) instead of the host's. A `--manifest` in a Cargo workspace reads the workspace: its member crates are never proposed for packaging (see "Rust workspaces"). |
+| `project DIR\|Cargo.toml [--name N] [--version V] [--summary S] [--url U] [--source URL] [--bin NAME]… [-a\|-n\|-f F,G] [--vendor] [--force]` | Write a spec for a non-crate Rust project (application, workspace) from its source tree, following the Fedora guidelines for non-crate projects. See "Non-crate projects". |
 | `workspace DIR\|Cargo.toml… [--local-root DIR]… [-r CHROOT] [--json]` | Read a Rust workspace with `cargo metadata`: list its member crates, and say where every crate the members ask for comes from — **SYSTEM** (Fedora ships it: use the package, do not vendor it), **PACKAGED**, **FEATURES**, **UPDATE**, **NEW**, **WORKSPACE** (a member; never asked of crates.io), **PATH** (a directory outside the workspace), **GIT** / **ALTREG** (a Git or alternate-registry dependency: no Fedora package provides it), **OPTIONAL** (only a feature the members do not enable asks for it). With a `vendor/` tree, audits it: **DROP** only for crates the `replace-with` config actually uses and Fedora's package satisfies as asked; everything else **KEEP**. See "Rust workspaces". |
 | `init CRATE[@REQ]… [--recursive] [--force] [--no-trial] [--apply-tests] [-r CHROOT] [--compat]` | Create packages: drafts `cargo-toml-edits.toml`, `rust2rpm.toml` (patch comments, license sources) and the spec, then runs test discovery. Skips packages that already exist unless `--force` (which overwrites both files). `-r CHROOT` decides what is missing against that target, as for `resolve`, and limits a package the host's Fedora already ships to that target (`targets.toml`). `--compat` creates compat packages (see "Compat packages"). A newly created package directory is `git init`ed, with `*.rpm`/`*.crate` in `.gitignore`, and committed as "Initial package version `V`"; `--force` on an already-`git init`ed package leaves the changes uncommitted. |
 | `regen CRATE…\|--all [--latest\|--version V\|--crate-file PATH] [--compat\|--no-compat]` | Regenerate spec and patches with rust2rpm, non-interactively. With `--latest` it updates the package to the newest release. With `--crate-file` (one crate only) it uses a local `.crate`, e.g. `cargo package` output of a version not yet on crates.io, and copies it into the package directory. `--compat` turns the package into a compat package, `--no-compat` back; otherwise a compat package stays one. The spec it replaces and its SRPMs are removed. |
@@ -328,6 +329,8 @@ drop-dependencies     = ["magnus"]                   # optional deps Fedora lack
 drop-features         = ["magnus", "tls-aws-lc-rs"]  # features needing them
 add-default-features  = ["tls-ring"]                 # replacement for a dropped default
 drop-targets          = ["test:slow", "bench:foo"]   # remove [[test]]/[[bench]]/… targets
+drop-release-profile  = true                         # remove [profile.release*]: conflicts with RPM flags
+set-license           = "MIT OR Apache-2.0"          # SPDX package.license instead of license-file
 
 [set-version]          # change a dependency requirement (e.g. to Fedora's version)
 jsonschema = "0.58"
@@ -932,11 +935,19 @@ A PyO3 crate built with maturin is a `cdylib` only: as a Rust crate package it
 would be empty. Package the Python distribution instead, with a hand-written
 `python-<name>.spec` from the upstream source (PyPI often has only wheels):
 `%cargo_prep` and `rm Cargo.lock` in `%prep`; `%pyproject_buildrequires` plus
-`%cargo_generate_buildrequires -f <maturin features>` in the module's directory
-(workspace path dependencies come from the source tree, cargo2rpm lists only the
-external crates); `export RUSTFLAGS='%{build_rustflags}'` and `%pyproject_wheel`
-per `pyproject.toml`; `%cargo_license` into `LICENSE.dependencies`; `License`
-covering the crates linked into the module; `%pytest` in `%check`. Remove
+`%cargo_generate_buildrequires -a -t` (the Fedora guidelines' form: maturin needs
+every dependency, even those of tests and of features that are not enabled; add
+`-f <maturin features>` only if `-a` is wrong for the project) in the module's
+directory (workspace path dependencies come from the source tree, cargo2rpm
+lists only the external crates); `%pyproject_wheel` per `pyproject.toml` with
+the default rustc flags (`%build_rustflags`, set in `$RUSTFLAGS` automatically on
+Fedora 39+; on older releases and EPEL `export RUSTFLAGS="%build_rustflags"`),
+and `maturin`/`setuptools-rust` settings must not strip debuginfo;
+`%{cargo_license_summary}` and `%{cargo_license} > LICENSE.dependencies` after
+the wheel build; `License` of the Python subpackage covering the crates linked
+into the module (`SourceLicense` for the source); `%pyproject_save_files
+--assert-license`, `LICENSE.dependencies` as `%license` in `%files`, checked
+with `rpm -qL -p`; `%pytest` in `%check`. Remove
 workspace members whose dependencies are not packaged (benchmarks, fuzzing) from
 `[workspace] members` in `%prep`. rust-deps does not manage such specs yet:
 build the SRPM with `rpmbuild -bs`, add it to the end of `mock --chain` with the
@@ -955,8 +966,8 @@ answers one question for every crate the members ask for: where it comes from.
 | `SYSTEM` | Fedora ships a matching version. The spec BuildRequires `crate(<name>)`. **Do not vendor it.** |
 | `PACKAGED` | already packaged in the packages root, or in a `--local-root` tree. |
 | `FEATURES` | Fedora's package lacks a feature the members ask for. |
-| `UPDATE` | Fedora ships another version: update it, make a compat package, or keep it vendored. |
-| `NEW` | not in Fedora: package it (`init --recursive`) or keep it vendored. |
+| `UPDATE` | Fedora ships another version: update it, make a compat package, or keep it vendored (see "Vendored crates"). |
+| `NEW` | not in Fedora: package it (`init --recursive`) or keep it vendored (see "Vendored crates"). |
 | `WORKSPACE` | a member of the workspace; the source tree provides it. It is never asked of crates.io, even when the requirement names a version (`helper = { path = "../helper", version = "1.0" }`, or `helper.workspace = true`). |
 | `PATH` | a path dependency outside the workspace; it comes from that directory. What that crate itself asks for from registries is followed and reported too. |
 | `GIT` | a dependency from a Git repository; not a crates.io crate, so no Fedora package provides it. |
@@ -987,10 +998,91 @@ $T init --recursive <the NEW crates>      # package what Fedora lacks; the
 # a newer release the workspace requirement does not ask for.
 ```
 
-Packaging the workspace's own crates is the other job: they are not on
-crates.io, so `cargo package --no-verify --workspace` with
-`regen --crate-file`, or a spec of the cargo2rpm shape (see "Python extension
-modules" above).
+Packaging the workspace's own crates is the other job. Members that are
+published on crates.io are `rust-<crate>` packages (`cargo package --no-verify
+--workspace` with `regen --crate-file` for a release not yet published). A
+project that is *not* published on crates.io, or an application with no library
+interface, is a non-crate project in the Fedora guidelines: see
+"Non-crate projects" below.
+
+### Non-crate projects
+
+`$T project <dir|Cargo.toml> [--name N] [--version V] [--summary S] [--url U]
+[--source URL] [--bin NAME]… [-a|-n|-f F,G] [--vendor] [--split] [--cmake DIR]
+[-r CHROOT] [--force]` writes
+`<root>/<name>/<name>.spec` from the source tree, as the guidelines' template:
+no `rust-` prefix, upstream source (not `%{crates_source}`), no `-devel` and
+no `crate(...)` Provides, `%cargo_prep`, `%cargo_generate_buildrequires -t`,
+`%cargo_build`, `%{cargo_license_summary}` and `%{cargo_license} >
+LICENSE.dependencies`, `install -Dpm 0755 target/rpm/<bin> -t
+%{buildroot}%{_bindir}` instead of `%cargo_install`, `SourceLicense` from the
+project's `package.license`, a `License` computed from the crates linked into
+the selected executables (the `%cargo_license_summary` logic), `%license` for
+the license files and `LICENSE.dependencies`, and `%cargo_test`. Feature flags
+(`-a`, `-n`, `-f`) go to every `%cargo_*` macro, as the guidelines require.
+
+The spec has `ExclusiveArch: %{rust_arches}`; `%global __cargo_common_opts ...
+--locked` when the project has a `Cargo.lock`; and `-- --workspace` (or `-p`
+for the packages of the `--bin` executables) on `%cargo_build`/`%cargo_test`
+when the project has several packages. A comment block lists what the source
+tree ships: executables (with a guess of client, server or tool), cdylib and
+staticlib targets, systemd units, sysusers.d/tmpfiles.d files, sample
+configuration, SELinux policy sources, desktop entries, man pages, CMake and
+Python subprojects, documentation sources. Directories named `examples`,
+`legacy`, `tests` are skipped.
+
+`--split` turns that list into a proposed layout: the main package (clients),
+`-server` (daemons by name, plus the units, sysusers and tmpfiles files, with
+`%systemd_*` scriptlets and `Requires` on the main package) and `-tools`. Each
+subpackage carries the licenses. It is a proposal: SELinux modules, desktop
+entries, CMake plugins, completions and configuration stay for hand editing,
+as the comment lists them.
+
+`--cmake DIR` also builds a CMake subproject of the tree with the standard
+macros: `%cmake -S DIR`, `%cmake_build`, `%cmake_install`, and `%ctest` when
+its `CMakeLists.txt` has tests. BuildRequires come from `project()` (gcc,
+gcc-c++) and `pkg_check_modules()` (`pkgconfig(...)`); `option()` defaults and
+`find_package()` calls are listed as comments, since `-D` arguments and the
+packages behind `find_package` need a decision. The `install(TARGETS ...)`
+destinations are listed as comments above the main `%files`, which the
+packager completes. One CMake subproject per spec (the macros share a build
+directory).
+
+`--vendor` is the last resort for crates Fedora lacks: it runs `cargo vendor`
+into `<name>-<version>-vendor.tar.xz` (Source1) and writes the vendored form
+(`%cargo_prep -v vendor`, no `%cargo_generate_buildrequires`,
+`%cargo_vendor_manifest`, `%license cargo-vendor.txt`; see "Vendored crates").
+It also writes `system-crates.txt` (the crates of `Cargo.lock` that Fedora
+ships at exactly the locked version; `-r CHROOT` asks another target) as
+Source10: on Fedora they become `crate()` BuildRequires, and the buildroot's
+copies are dropped from the `bundled(crate())` Provides, which are also cut to
+what the executables link (no dev-dependencies, no other platforms). `vendor/`
+loses its executable bits (`brp-mangle-shebangs`).
+Prefer packaging the missing crates (`workspace`, then `init --recursive`).
+
+The spec is written once (`--force` overwrites) and then maintained by hand.
+`ACTION NEEDED` lines name what could not be determined (Summary, URL,
+licenses) and the `Source` URL to verify; the spec has `FIXME` there. The
+default is a forge archive of tag `v<version>`; a different top-level
+directory needs `%autosetup -n`. A project that builds C code or is a
+Python extension is not covered (see "Python extension modules").
+
+### Vendored crates
+
+"Keep it vendored" is a last resort (Fedora's bundling rules). When a
+dependency really is vendored, the guidelines require, in addition to the
+package-level justification:
+
+- `%cargo_prep -v vendor` in `%prep` (vendor tarball as an extra source), and
+  no `%cargo_generate_buildrequires` (the vendored crates need no BuildRequires);
+- `%cargo_vendor_manifest` in `%build` after `%cargo_build`, and the generated
+  `cargo-vendor.txt` as `%license` in the package with the executables. An RPM
+  generator turns it into `Provides: bundled(crate(<name>)) = <version>`;
+  without it, hand-written `Provides: bundled(crate(...))` are required;
+- no Rust library interface (no `-devel` subpackage) in such a package;
+- a git dependency is replaced by a crates.io release when one fits, otherwise
+  bundled as a path dependency from a separate source tarball; `[patch]`
+  entries are dropped in favour of published crates where possible.
 
 ## Packaging inside the upstream repository
 

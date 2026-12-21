@@ -169,6 +169,13 @@ def regen(
                 old.unlink()
         if new.crate_file and new.crate_file.exists():
             pkginit.write_sources_file(pkg.dir, new.crate_file)
+            with tempfile.TemporaryDirectory() as tmp:
+                patched = archives.extract_patched(new, Path(tmp)) / "Cargo.toml"
+                must, should = metadata_issues(tomllib.loads(patched.read_text()))
+            for msg in must:
+                util.action(f"{pkg.crate}: {msg}")
+            for msg in should:
+                util.warn(f"{pkg.crate}: {msg}")
             requires = cfg.get("requires", {})
             if not (requires.get("build") or requires.get("lib")):
                 if hint := pkginit.sys_hint(
@@ -223,35 +230,44 @@ def binary_license(pkg: packages.LocalPackage) -> str | None:
     spec = pkg.spec.read_text()
     m = re.search(r"^%cargo_build(.*)$", spec, re.M)
     args = cargo_feature_flags((m.group(1) if m else "").split())
+    with tempfile.TemporaryDirectory() as tmp:
+        return license_summary(archives.extract_patched(pkg, Path(tmp)), args)
+
+
+def license_summary(
+    src: Path, args: list[str], only: list[str] | None = None
+) -> str | None:
+    """The licenses of the crates linked into the executables of the source tree src
+    (of the packages `only`, else of the whole workspace), as an SPDX conjunction."""
     # cargo tree as %cargo_license_summary (cargo2rpm) runs it, but online: offline, a fresh
     # resolution without dev-dependencies can miss crates that 'cargo fetch' did not index
     env = {**os.environ, "RUSTC_BOOTSTRAP": "1"}
-    with tempfile.TemporaryDirectory() as tmp:
-        src = archives.extract_patched(pkg, Path(tmp))
-        res = util.run(
-            [
-                "cargo",
-                "tree",
-                "-Zavoid-dev-deps",
-                "--workspace",
-                "--edges=no-build,no-dev,no-proc-macro",
-                "--target=all",
-                "--prefix=none",
-                "--format",
-                "# {l}",
-                *args,
-            ],
-            cwd=src,
-            env=env,
-            capture_output=True,
-        )
+    scope = [a for p in only for a in ("-p", p)] if only else ["--workspace"]
+    res = util.run(
+        [
+            "cargo",
+            "tree",
+            "-Zavoid-dev-deps",
+            *scope,
+            "--edges=no-build,no-dev,no-proc-macro",
+            "--target=all",
+            "--prefix=none",
+            "--format",
+            "# {l}",
+            *args,
+        ],
+        cwd=src,
+        env=env,
+        capture_output=True,
+    )
     if res.returncode:
         return None
     licenses = set()
     for ln in res.stdout.splitlines():
         if not ln.startswith("# "):
             continue
-        lic = ln.removeprefix("# ").removesuffix(" (*)").strip().replace("/", " OR ")
+        lic = ln.removeprefix("# ").removesuffix(" (*)").strip()
+        lic = re.sub(r"\s*/\s*", " OR ", lic)  # "MIT/Apache-2.0" and "MIT / Apache-2.0"
         if not lic:
             return None  # a crate with only a license-file: needs a look
         if (
@@ -292,6 +308,30 @@ def compiled_doc_files(crate_file: Path, spec: Path) -> list[str]:
             r'include_(?:str|bytes)!\s*\(\s*"(?:[^"]*/)?' + re.escape(d) + '"', sources
         )
     ]
+
+
+NIGHTLY_FEATURE_RE = re.compile(r"^(nightly|unstable|rustc-dep-of-std)([-_].*)?$")
+
+
+def metadata_issues(cargo_toml: dict) -> tuple[list[str], list[str]]:
+    """(must fix, should fix) problems of the patched Cargo.toml against the Fedora Rust guidelines."""
+    must, should = [], []
+    if cargo_toml.get("profile", {}).get("release"):
+        must.append(
+            "the [profile.release] settings conflict with the default RPM compiler flags; "
+            "add drop-release-profile = true to cargo-toml-edits.toml"
+        )
+    if "license-file" in cargo_toml.get("package", {}):
+        must.append(
+            "package.license-file is set; the license metadata must be an SPDX package.license "
+            'matching the spec: add set-license = "<SPDX expression>" to cargo-toml-edits.toml'
+        )
+    if nightly := sorted(f for f in cargo_toml.get("features", {}) if NIGHTLY_FEATURE_RE.match(f)):
+        should.append(
+            f"features {', '.join(nightly)} look nightly-only or unstable; Fedora ships only stable rustc, "
+            "so if they need nightly add them to drop-features in cargo-toml-edits.toml"
+        )
+    return must, should
 
 
 SYSTEM_BIN_DIRS = ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/")

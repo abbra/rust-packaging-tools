@@ -17,6 +17,8 @@ EDIT_KEYS = {
     "drop-features": list,
     "add-default-features": list,
     "drop-targets": list,
+    "drop-release-profile": bool,
+    "set-license": str,
     "set-version": dict,
     "set-dev-version": dict,
     "add-dev-dependencies": dict,
@@ -46,6 +48,8 @@ def apply_edits(text: str, edits: dict) -> str:
     drop_targets = set(edits.get("drop-targets", []))
     set_ver = edits.get("set-version", {})
     set_dev_ver = edits.get("set-dev-version", {})
+    drop_profile = edits.get("drop-release-profile", False)
+    set_license = edits.get("set-license")
 
     # features may refer to dev-dependencies; drop those references too, unless
     # the crate also has a regular dependency of that name
@@ -69,6 +73,11 @@ def apply_edits(text: str, edits: dict) -> str:
     saw_features = False
     for block in re.split(r"\n(?=\[)", text):
         header = block.split("\n", 1)[0].strip()
+        if drop_profile and re.match(r"^\[profile\.release(\.[^\]]*)?\]$", header):
+            continue
+        if set_license and header == "[package]":
+            block = re.sub(r"(?m)^(license|license-file)\s*=.*\n?", "", block)
+            block = block.rstrip("\n") + f"\nlicense = {json.dumps(set_license)}\n"
         if declare and header == "[lints.rust.unexpected_cfgs]":
             continue  # written again below, with the dropped features
         if declare and header == "[lints.rust]":
@@ -235,4 +244,11 @@ def describe_edits(edits: dict) -> list[str]:
         out.append("restore dev-dependencies needed by tests: " + ", ".join(v))
     if v := edits.get("drop-targets"):
         out.append(f"drop targets: {', '.join(v)}")
+    if edits.get("drop-release-profile"):
+        out.append(
+            "remove the [profile.release] settings, which conflict with the distribution's rustc flags"
+        )
+    if v := edits.get("set-license"):
+        out.append(f"set package.license to the SPDX expression {v} instead of package.license-file")
+
     return out

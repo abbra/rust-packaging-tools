@@ -34,6 +34,7 @@ from . import (
     doctor,
     edits,
     fedora,
+    nocrate,
     packit,
     packages,
     pkginit,

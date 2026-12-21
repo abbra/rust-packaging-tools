@@ -37,6 +37,7 @@ TUI_PLAYBOOKS = {
     "status": TuiPlaybook(result="status"),
     "resolve": TuiPlaybook(result="resolve"),
     "workspace": TuiPlaybook(result="workspace"),
+    "project": TuiPlaybook(),
     "order": TuiPlaybook(result="order"),
     "check-targets": TuiPlaybook(),
     "init": TuiPlaybook(),

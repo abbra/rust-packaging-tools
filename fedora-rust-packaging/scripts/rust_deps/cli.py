@@ -16,6 +16,7 @@ from . import coprlogs
 from . import distgit
 from . import doctor
 from . import edits
+from . import nocrate
 from . import packit
 from . import pkginit
 from . import regen
@@ -92,6 +93,41 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh", action="store_true", help="refresh the cached Fedora crate list"
     )
     sp.set_defaults(func=resolver.cmd_resolve)
+
+    sp = sub.add_parser(
+        "project",
+        help="write a spec for a Rust project that is not a crate (an application, a workspace)",
+    )
+    sp.add_argument("project", type=Path, metavar="DIR|Cargo.toml", help="the project's source tree")
+    sp.add_argument("--name", help="source package name (default: the root package or directory; never rust-*)")
+    sp.add_argument("--version", help="default: the root package's version")
+    sp.add_argument("--summary", help="default: the first sentence of the description")
+    sp.add_argument("--url", help="default: the repository or homepage in Cargo.toml")
+    sp.add_argument("--source", help="Source URL (default: a forge archive of tag v<version>)")
+    sp.add_argument("--bin", action="append", metavar="NAME", help="install only this executable (repeatable)")
+    sp.add_argument("-a", "--all-features", action="store_true", help="pass -a to every %%cargo_* macro")
+    sp.add_argument("-n", "--no-default-features", action="store_true", help="pass -n to every %%cargo_* macro")
+    sp.add_argument("-f", "--features", type=lambda s: s.split(","), metavar="F,G", help="pass -f to every %%cargo_* macro")
+    sp.add_argument(
+        "--vendor",
+        action="store_true",
+        help="build from a vendor tarball (cargo vendor) with a bundled(crate()) manifest instead of system crates",
+    )
+    sp.add_argument(
+        "--split",
+        action="store_true",
+        help="propose subpackages: -server (daemons, units, sysusers, tmpfiles), -tools, and the main package for the rest",
+    )
+    sp.add_argument(
+        "--cmake",
+        metavar="DIR",
+        help="also build this CMake subproject of the tree (%%cmake, %%cmake_build, %%cmake_install, %%ctest); "
+        "BuildRequires come from its pkg_check_modules() calls",
+    )
+    sp.add_argument("-r", "--chroot", dest="target", metavar="CHROOT", help="with --vendor: Fedora crates of this chroot, not the host's")
+    sp.add_argument("--refresh", action="store_true", help="refresh the cached Fedora crate list")
+    sp.add_argument("--force", action="store_true", help="overwrite an existing spec")
+    sp.set_defaults(func=nocrate.cmd_project)
 
     sp = sub.add_parser(
         "workspace",

@@ -45,6 +45,10 @@ Read them as follows (forms can be combined with `--root <dir>`):
   repository): audit it — its member crates, and where every crate the members
   ask for comes from. Fedora ships some of them: those must not be vendored
   ("Rust workspaces" in `references/MANUAL.md`).
+- **a project that is not a crate** (an application or workspace built from
+  upstream sources, not published on crates.io): `project <dir>` writes its
+  spec ("Non-crate projects" in `references/MANUAL.md`); check its
+  dependencies with `workspace <dir>` first.
 - **a `rust-deps` command** with its arguments (`status`, `resolve …`,
   `trial <crate>`, `srpm --all`, `review --all -r <chroot>`,
   `check-targets --all --project <owner/project>`,

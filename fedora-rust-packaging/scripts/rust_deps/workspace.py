@@ -48,12 +48,18 @@ ORDER = [
     "alt",
     "optional",
 ]
+# What Fedora's Rust guidelines require of a package that vendors crates.
+VENDOR_RULE = (
+    "a vendored crate needs a bundled(crate(...)) Provides (%cargo_vendor_manifest with %cargo_prep -v), "
+    "and the package cannot ship a -devel subpackage"
+)
 ADVICE = {
     "fedora": "Fedora ships this version: the spec BuildRequires crate(<name>); do not vendor it.",
     "local": "already packaged in the packages root; build against it.",
     "features": "Fedora's package lacks a feature the workspace asks for; check its Cargo.toml patch.",
-    "update": "Fedora ships another version; update that package, make a compat package, or keep it vendored.",
-    "new": "not in Fedora; package it with 'rust-deps init' or keep it vendored.",
+    "update": "Fedora ships another version; update that package, make a compat package, or keep it vendored "
+    f"({VENDOR_RULE}).",
+    "new": f"not in Fedora; package it with 'rust-deps init' or keep it vendored ({VENDOR_RULE}).",
     "workspace": "a member of the workspace; the source tree provides it.",
     "path": "a path dependency outside the workspace; it comes from that directory.",
     "git": "a dependency from a Git repository; not a crates.io crate, so no Fedora package provides it.",
@@ -263,7 +269,7 @@ def report(manifest: resolver.Manifest, index: fedora.FedoraIndex, local: dict) 
                 for i in found
                 if i.status == "new"
             )
-            + "  (or keep those vendored)."
+            + f"  (or keep those vendored: {VENDOR_RULE})."
         )
     if counts["update"]:
         util.info(
@@ -343,7 +349,8 @@ def report(manifest: resolver.Manifest, index: fedora.FedoraIndex, local: dict) 
                 )
         util.info(
             f"{drop} of the {len(vendored)} vendored crates can be dropped; "
-            "the rest are needed by the workspace or not covered by a Fedora package that satisfies it."
+            "the rest are needed by the workspace or not covered by a Fedora package that satisfies it. "
+            f"What stays vendored: {VENDOR_RULE}."
         )
     elif counts["new"]:
         util.info("")
