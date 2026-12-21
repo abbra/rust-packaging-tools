@@ -1052,6 +1052,18 @@ the trial fails, the `install(TARGETS ...)` destinations are listed as a
 FIXME comment instead. Move files to subpackages by hand. One CMake
 subproject per spec (the macros share a build directory).
 
+Files with one right place are installed and listed in `%files` without
+`--split`: desktop entries (`desktop-file-install`, validated in `%check`),
+AppStream metainfo (validated), man pages, polkit actions, udev and polkit
+`.rules` (by directory name), shell completions (in a `completions`
+directory), logrotate files. SELinux policy modules (`.te` with `.fc`/`.if`)
+get a noarch `-selinux` subpackage: built with the devel Makefile, installed
+as `%{_datadir}/selinux/packages/%{selinuxtype}/NAME.pp.bz2`, loaded with
+`%selinux_modules_install` and removed/relabelled in the scriptlets. Sample
+configuration, documentation sources and `cdylib` targets stay in the
+deliverables comment. Files under the `--cmake` directory are left to its
+install rules.
+
 `--vendor` is the last resort for crates Fedora lacks: it runs `cargo vendor`
 into `<name>-<version>-vendor.tar.xz` (Source1) and writes the vendored form
 (`%cargo_prep -v vendor`, no `%cargo_generate_buildrequires`,
