@@ -16,6 +16,7 @@ from pathlib import Path
 import json
 import os
 import re
+import shutil
 import tempfile
 import tomllib
 
@@ -498,6 +499,7 @@ def render_spec(
     native_unknown: list[str] | None = None,
     builds: list[variants.Build] | None = None,
     git_config: tuple = (),
+    lock_source: bool = False,
 ) -> str:
     lic = " AND\n    ".join(top_level_terms(license_summary))
     groups = groups or [Group("", summary, bins=list(bins))]
@@ -526,6 +528,8 @@ def render_spec(
         *(["Source1:        %{name}-%{version}-vendor.tar.xz"] if vendor else []),
         *(f"{f'Source{t.vendor_n}:':<16}{t.vendor}" for t in trees if t.vendor),
         *(f"{f'Source{t.patch_n}:':<16}{t.patch}" for t in trees if t.patch),
+        *(["# upstream does not track Cargo.lock: this is the one the tarball was vendored with",
+           "Source9:        Cargo.lock"] if lock_source else []),
         *(["# crates Fedora ships at the exact locked version (rust-deps project writes it)",
            "Source10:       system-crates.txt"] if system_crates else []),
         "",
@@ -551,9 +555,11 @@ def render_spec(
             "",
         ]),
         "%prep",
-        *(["%autosetup -N", "# a tree per variant, each with its own patched manifests, Cargo.lock and vendor/",
+        *(["%autosetup -N", *(["cp -p %{SOURCE9} Cargo.lock"] if lock_source else []),
+           "# a tree per variant, each with its own patched manifests, Cargo.lock and vendor/",
            *(f"cp -a . {b.dir}" for b in extra)] if builds else
-          ["%autosetup -p1" + (" -a1" if vendor else ""), "%cargo_prep" + (" -v vendor" if vendor else ""),
+          ["%autosetup -p1" + (" -a1" if vendor else ""), *(["cp -p %{SOURCE9} Cargo.lock"] if lock_source else []),
+           "%cargo_prep" + (" -v vendor" if vendor else ""),
            *git_config_lines(git_config)]),
         *(x for b in builds or [] for x in in_dir(b, [
             f"# {b.name or 'main'} build",
@@ -854,6 +860,12 @@ def cmd_project(args) -> None:
     system = system_crates_manifest(root, args.refresh, args.target) if args.vendor else []
     # without --vendor the crate()-devel packages bring the C libraries they link
     native, native_unknown = native_requires(manifest, scope) if args.vendor else ([], [])
+    lock_source = (root / "Cargo.lock").is_file() and util.run(
+        ["git", "-C", str(root), "ls-files", "--error-unmatch", "Cargo.lock"], capture_output=True).returncode != 0
+    if lock_source and args.vendor:
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / "Cargo.lock", pkg_dir / "Cargo.lock")
+        util.action(f"{name}: upstream does not track Cargo.lock; the one in {pkg_dir} is a Source: ask upstream to commit it")
     git_config: tuple = ()
     if args.vendor and not builds:
         pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -884,6 +896,7 @@ def cmd_project(args) -> None:
         native_unknown=native_unknown,
         builds=builds,
         git_config=git_config,
+        lock_source=lock_source and args.vendor,
     )
     pkg_dir.mkdir(parents=True, exist_ok=True)
     spec_path.write_text(spec)
