@@ -3754,4 +3754,4 @@ def test_cmake_info_reads_requires_options_and_install_destinations(tmp_path):
                                   license_files=["LICENSE"], doc_files=[], cmake=c)
     assert "BuildRequires:  pkgconfig(libnm)" in spec and "%cmake -S plug\n%cmake_build" in spec
     assert "%install\ninstall -Dpm 0755 target/rpm/t -t %{buildroot}%{_bindir}\n%cmake_install" in spec
-    assert "%ctest" in spec and "#   plugin -> %{_libdir}/NetworkManager" in spec
+    assert "%ctest" in spec and "#   plugin -> %%{_libdir}/NetworkManager" in spec

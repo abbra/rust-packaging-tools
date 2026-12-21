@@ -66,7 +66,7 @@ DELIVERABLE_KINDS = (
     (re.compile(r"(\.tmpfiles|^tmpfiles\.conf)$"), "tmpfiles", "tmpfiles.d file"),
     (re.compile(r"\.desktop$"), "desktop", "desktop entry (needs desktop-file-validate; likely a GUI subpackage)"),
     (re.compile(r"\.(te|fc)$"), "selinux", "SELinux policy source (needs selinux-policy-devel and scriptlets)"),
-    (re.compile(r"\.(toml|conf|ini|yaml|json)\.example$"), "config", "sample configuration (%config(noreplace) under /etc)"),
+    (re.compile(r"\.(toml|conf|ini|yaml|json)\.example$"), "config", "sample configuration (%%config(noreplace) under /etc)"),
     (re.compile(r"\.[1-8]$"), "man", "man page"),
     (re.compile(r"^(book\.toml|mkdocs\.yml)$"), "docs", "documentation source"),
 )
@@ -117,7 +117,7 @@ def describe(kind: str) -> str:
     kinds = {k: w for _, k, w in DELIVERABLE_KINDS}
     return kinds.get(kind) or {
         "library": "library target (a cdylib/staticlib is not installed by cargo install)",
-        "cmake": "CMake project (needs its own %cmake build and BuildRequires)",
+        "cmake": "CMake project (needs its own %%cmake build and BuildRequires)",
         "python": "Python project (see 'Python extension modules')",
     }[kind]
 
@@ -348,8 +348,8 @@ def render_spec(
             *(["%license cargo-vendor.txt"] if vendor else []),
             *(f"%doc {f}" for f in doc_files if not g.suffix),
             *files,
-            *(["# FIXME: list what %cmake_install ships (install() in CMakeLists.txt):",
-               *(f"#   {i}" for i in cmake.installs or ["(nothing found)"])] if cmake and g is groups[0] else []),
+            *(["# FIXME: list what %%cmake_install ships (install() in CMakeLists.txt):",
+               *(f"#   {i}".replace("%", "%%") for i in cmake.installs or ["(nothing found)"])] if cmake and g is groups[0] else []),
             "",
         ]
     for _, _, _, sc in rendered:
