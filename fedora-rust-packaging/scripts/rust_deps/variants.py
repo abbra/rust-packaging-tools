@@ -21,10 +21,11 @@ class Build:
     name: str
     flags: str
     drop: frozenset  # {(package, dependency key)}: optional Git dependencies this build does not enable
-    vendor: str = ""  # Source file names, shared by builds with the same drop set
+    vendor: str = ""  # Source file names, shared by builds with the same drop set: the crates only this tree has
     patch: str | None = None
     vendor_n: int = 0
     patch_n: int = 0
+    git_config: tuple = ()  # .cargo/config.toml lines that replace the Git sources by vendor/
 
     @property
     def dir(self) -> str:
