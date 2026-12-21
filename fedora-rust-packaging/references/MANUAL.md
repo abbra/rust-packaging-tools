@@ -1186,7 +1186,7 @@ adopted package, `dist-git` then prepares the Fedora update.
 `Cargo.lock` holds every optional dependency, so a project with optional Git forks of one crate (for example a ROCm and a SYCL backend of `candle-core`) cannot be vendored in one `cargo vendor` run. With `--vendor`, `project` builds the main build and one build per `--variant` from separate trees:
 
 - It reads which optional Git dependencies each build enables (the build's features, `-n` for no default features, forwarded through `crate/feature` and `dep:` entries) and prunes the others from the manifests and `Cargo.lock` in a copy of the tree. Needs `python3-tomlkit`.
-- Per distinct tree it writes `NAME-prune-V.patch` (applied in `%prep`) and `NAME-VERSION-vendor[-V].tar.xz`.
+- Per distinct tree it writes `NAME-prune-V.patch` (applied in `%prep`). One `NAME-VERSION-vendor.tar.xz` holds the crates every build shares (same checksum file); `NAME-VERSION-vendor-V.tar.xz` holds only what a variant adds. `%prep` unpacks both into each tree and appends the `[source."git+..."]` replacements to `.cargo/config.toml`, which `%cargo_prep -v` does not write (also for projects with a plain Git dependency under `--vendor`).
 - The spec copies the tree per variant, builds each, and ships it as subpackage `-V` with executables `X-V` and its own `cargo-vendor.txt` (`bundled(crate())` Provides) and `LICENSE.dependencies`. `License:` is the union over the builds.
 - Without `--variant`, optional Git dependencies still get pruned for the main build.
 

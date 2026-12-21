@@ -497,6 +497,7 @@ def render_spec(
     native: list[str] | None = None,
     native_unknown: list[str] | None = None,
     builds: list[variants.Build] | None = None,
+    git_config: tuple = (),
 ) -> str:
     lic = " AND\n    ".join(top_level_terms(license_summary))
     groups = groups or [Group("", summary, bins=list(bins))]
@@ -505,7 +506,7 @@ def render_spec(
     units = any(g.units for g in groups)
     args = f" -- {scope}" if scope else ""
     extra = [b for b in builds or [] if b.name]
-    trees = list({b.vendor: b for b in builds or []}.values())  # one vendor tarball and patch per distinct tree
+    trees = list({b.drop: b for b in builds or []}.values())  # one patch and set of extra crates per distinct tree
     lines = [
         *(["%global selinuxtype targeted", ""] if any(g.selinux for g in groups) else []),
         *(["# --locked: build exactly the versions of Cargo.lock",
@@ -522,8 +523,8 @@ def render_spec(
         "",
         f"URL:            {url}",
         f"Source:         {source}",
-        *(["Source1:        %{name}-%{version}-vendor.tar.xz"] if vendor and not builds else []),
-        *(f"{f'Source{t.vendor_n}:':<16}{t.vendor}" for t in trees),
+        *(["Source1:        %{name}-%{version}-vendor.tar.xz"] if vendor else []),
+        *(f"{f'Source{t.vendor_n}:':<16}{t.vendor}" for t in trees if t.vendor),
         *(f"{f'Source{t.patch_n}:':<16}{t.patch}" for t in trees if t.patch),
         *(["# crates Fedora ships at the exact locked version (rust-deps project writes it)",
            "Source10:       system-crates.txt"] if system_crates else []),
@@ -552,12 +553,15 @@ def render_spec(
         "%prep",
         *(["%autosetup -N", "# a tree per variant, each with its own patched manifests, Cargo.lock and vendor/",
            *(f"cp -a . {b.dir}" for b in extra)] if builds else
-          ["%autosetup -p1" + (" -a1" if vendor else ""), "%cargo_prep" + (" -v vendor" if vendor else "")]),
+          ["%autosetup -p1" + (" -a1" if vendor else ""), "%cargo_prep" + (" -v vendor" if vendor else ""),
+           *git_config_lines(git_config)]),
         *(x for b in builds or [] for x in in_dir(b, [
             f"# {b.name or 'main'} build",
             *([f"patch -p1 -i %{{SOURCE{b.patch_n}}}"] if b.patch else []),
-            f"tar -xJf %{{SOURCE{b.vendor_n}}}",
+            "tar -xJf %{SOURCE1}",
+            *([f"tar -xJf %{{SOURCE{b.vendor_n}}}"] if b.vendor else []),
             "%cargo_prep -v vendor",
+            *git_config_lines(b.git_config),
         ])),
         *(["# brp-mangle-shebangs aborts on +x scripts in vendored crates"] if vendor else []),
         *(x for b in builds or [] for x in in_dir(b, ["find vendor/ -type f -exec chmod -x {} \\;"])),
@@ -672,18 +676,35 @@ def system_crates_manifest(root: Path, refresh: bool, target: str | None) -> lis
     )
 
 
-def make_vendor_tarball(manifest: Path, dest: Path) -> None:
-    """cargo vendor into a vendor/ directory, packed as dest (vendor/ at the top level)."""
+def git_config_lines(config: tuple) -> list[str]:
+    """%prep lines that append the Git source replacements to .cargo/config.toml (%cargo_prep -v only sets crates.io)."""
+    return ["cat >> .cargo/config.toml << 'EOF'", *config, "EOF"] if config else []
+
+
+def vendor_into(manifest: Path, out: Path) -> tuple:
+    """cargo vendor into out (a vendor/ directory); the config lines that replace its Git sources."""
+    res = util.run(["cargo", "vendor", "--manifest-path", str(manifest), str(out)], capture_output=True)
+    if res.returncode:
+        util.die(f"cargo vendor failed:\n{res.stderr}")
+    blocks = [b for b in res.stdout.strip().split("\n\n") if b.startswith('[source."git+')]
+    return tuple(line for b in blocks for line in [*b.splitlines(), ""])[:-1] if blocks else ()
+
+
+def pack_vendor(parent: Path, names: list[str], dest: Path) -> None:
+    """Pack parent/vendor/NAME for the names, as dest (vendor/ at the top level)."""
+    listing = parent / "files.txt"
+    listing.write_text("".join(f"vendor/{n}\n" for n in names))
+    res = util.run(["tar", "-C", str(parent), "-cJf", str(dest), "-T", str(listing)], capture_output=True)
+    if res.returncode:
+        util.die(f"tar failed:\n{res.stderr}")
+
+
+def make_vendor_tarball(manifest: Path, dest: Path) -> tuple:
+    """cargo vendor, packed as dest; the Git source replacements for .cargo/config.toml."""
     with tempfile.TemporaryDirectory() as tmp:
-        res = util.run(
-            ["cargo", "vendor", "--manifest-path", str(manifest), str(Path(tmp) / "vendor")],
-            capture_output=True,
-        )
-        if res.returncode:
-            util.die(f"cargo vendor failed:\n{res.stderr}")
-        res = util.run(["tar", "-C", tmp, "-cJf", str(dest), "vendor"], capture_output=True)
-        if res.returncode:
-            util.die(f"tar failed:\n{res.stderr}")
+        config = vendor_into(manifest, Path(tmp) / "vendor")
+        pack_vendor(Path(tmp), sorted(p.name for p in (Path(tmp) / "vendor").iterdir()), dest)
+        return config
 
 
 def not_shipped(root: Path, pkg: dict, binary: str) -> bool:
@@ -714,36 +735,51 @@ def plan_builds(args, members: list[dict], bin_pkgs: list[str], name: str, versi
 
 
 def make_trees(builds: list[Build], root: Path, members: list[dict], pkg_dir: Path, bin_pkgs: list[str], name: str, version: str) -> str | None:
-    """Write the patch and the vendor tarball of each distinct tree (named in the builds); the License of them all."""
+    """Write the patch of each distinct tree, one vendor tarball of the crates all trees share and one of each
+    tree's own crates; the License of them all."""
     done: dict = {}
     lics: list[str] = []
     for b in builds:
-        tag = b.name or "main"
         if b.drop not in done:
             n = len(done)
-            done[b.drop] = (n, f"%{{name}}-%{{version}}-vendor{'-' + b.name if b.name else ''}.tar.xz",
-                            f"%{{name}}-prune-{tag}.patch" if b.drop else None)
+            done[b.drop] = (n, f"%{{name}}-%{{version}}-vendor-{b.name or 'main'}.tar.xz", f"%{{name}}-prune-{b.name or 'main'}.patch" if b.drop else None)
         n, b.vendor, b.patch = done[b.drop]
-        b.vendor_n, b.patch_n = 1 + n, 20 + n
-    seen = set()
+        b.vendor_n, b.patch_n = 2 + n, 20 + n
+    out = lambda s: pkg_dir / s.replace("%{name}", name).replace("%{version}", version)
+    vendored: dict = {}  # drop set -> (vendor dir, git config)
     with tempfile.TemporaryDirectory() as tmp:
         for b in builds:
             tree = root
-            if b.drop:
+            if b.drop and b.drop not in vendored:
                 tree = Path(tmp) / (b.name or "main")
-                patch = variants.pruned_tree(root, members, b.drop, tree)
-                dropped = ", ".join(sorted(f"{k} of {p}" for p, k in b.drop))
-                util.info(f"   {b.name or 'main'}: pruned {dropped}")
-                if b.vendor not in seen:
-                    (pkg_dir / b.patch.replace("%{name}", name)).write_text(patch)
+                out(b.patch).write_text(variants.pruned_tree(root, members, b.drop, tree))
+                util.info(f"   {b.name or 'main'}: pruned " + ", ".join(sorted(f"{k} of {p}" for p, k in b.drop)))
+            elif b.drop:
+                tree = Path(tmp) / next(x.name or "main" for x in builds if x.drop == b.drop)
             lic = regen.license_summary(tree, regen.cargo_feature_flags(b.flags.split()), bin_pkgs)
             if lic:
                 lics += top_level_terms(lic)
-            if b.vendor not in seen:
-                seen.add(b.vendor)
-                dest = pkg_dir / b.vendor.replace("%{name}", name).replace("%{version}", version)
-                make_vendor_tarball(tree / "Cargo.toml", dest)
-                util.info(f"   wrote {dest}")
+            if b.drop not in vendored:
+                vdir = Path(tmp) / f"vendor-{len(vendored)}"
+                vendored[b.drop] = (vdir, vendor_into(tree / "Cargo.toml", vdir / "vendor"))
+            b.git_config = vendored[b.drop][1]
+        # a crate is shared when every tree has it with the same checksum file; the rest goes to its tree's tarball
+        trees = {d: {p.name: (p / ".cargo-checksum.json").read_bytes() for p in (v / "vendor").iterdir()} for d, (v, _) in vendored.items()}
+        common = set.intersection(*(set(t.items()) for t in trees.values()))
+        names = {n for n, _ in common}
+        first = next(iter(vendored.values()))[0]
+        pack_vendor(first, sorted(names), out("%{name}-%{version}-vendor.tar.xz"))
+        util.info(f"   wrote {out('%{name}-%{version}-vendor.tar.xz')}: {len(names)} crates all builds share")
+        for drop, (vdir, _) in vendored.items():
+            b = next(x for x in builds if x.drop == drop)
+            mine = sorted(set(trees[drop]) - names)
+            if mine:
+                pack_vendor(vdir, mine, out(b.vendor))
+                util.info(f"   wrote {out(b.vendor)}: {len(mine)} crates of the {b.name or 'main'} build")
+            else:
+                for x in builds:
+                    if x.drop == drop:
+                        x.vendor = ""
     return " AND ".join(sorted(set(lics))) if lics else None
 
 
@@ -818,6 +854,12 @@ def cmd_project(args) -> None:
     system = system_crates_manifest(root, args.refresh, args.target) if args.vendor else []
     # without --vendor the crate()-devel packages bring the C libraries they link
     native, native_unknown = native_requires(manifest, scope) if args.vendor else ([], [])
+    git_config: tuple = ()
+    if args.vendor and not builds:
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        tarball = pkg_dir / f"{name}-{version}-vendor.tar.xz"
+        git_config = make_vendor_tarball(manifest, tarball)
+        util.info(f"   wrote {tarball}")
     spec = render_spec(
         name=name,
         version=version,
@@ -841,6 +883,7 @@ def cmd_project(args) -> None:
         native=native,
         native_unknown=native_unknown,
         builds=builds,
+        git_config=git_config,
     )
     pkg_dir.mkdir(parents=True, exist_ok=True)
     spec_path.write_text(spec)
@@ -861,9 +904,6 @@ def cmd_project(args) -> None:
             "in a patch applied in %prep, then update Cargo.lock (--vendor prunes the optional ones)"
         )
     if args.vendor and not builds:
-        tarball = pkg_dir / f"{name}-{version}-vendor.tar.xz"
-        make_vendor_tarball(manifest, tarball)
-        util.info(f"   wrote {tarball}")
         util.action(
             f"{name}: vendored crates are bundled: justify it in the review; the package ships no -devel, "
             "and %cargo_vendor_manifest provides the bundled(crate()) Provides"
