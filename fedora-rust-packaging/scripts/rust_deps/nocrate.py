@@ -24,6 +24,7 @@ from . import fedora
 from . import regen
 from . import resolver
 from . import util
+from . import variants
 
 LICENSE_NOTE = "# LICENSE.dependencies contains a full license breakdown"
 
@@ -495,6 +496,7 @@ def render_spec(
     cmake: CMakeSub | None = None,
     native: list[str] | None = None,
     native_unknown: list[str] | None = None,
+    builds: list[variants.Build] | None = None,
 ) -> str:
     lic = " AND\n    ".join(top_level_terms(license_summary))
     groups = groups or [Group("", summary, bins=list(bins))]
@@ -502,6 +504,8 @@ def render_spec(
     rendered = [render_group(g, split) for g in groups]
     units = any(g.units for g in groups)
     args = f" -- {scope}" if scope else ""
+    extra = [b for b in builds or [] if b.name]
+    trees = list({b.vendor: b for b in builds or []}.values())  # one vendor tarball and patch per distinct tree
     lines = [
         *(["%global selinuxtype targeted", ""] if any(g.selinux for g in groups) else []),
         *(["# --locked: build exactly the versions of Cargo.lock",
@@ -518,7 +522,9 @@ def render_spec(
         "",
         f"URL:            {url}",
         f"Source:         {source}",
-        *(["Source1:        %{name}-%{version}-vendor.tar.xz"] if vendor else []),
+        *(["Source1:        %{name}-%{version}-vendor.tar.xz"] if vendor and not builds else []),
+        *(f"{f'Source{t.vendor_n}:':<16}{t.vendor}" for t in trees),
+        *(f"{f'Source{t.patch_n}:':<16}{t.patch}" for t in trees if t.patch),
         *(["# crates Fedora ships at the exact locked version (rust-deps project writes it)",
            "Source10:       system-crates.txt"] if system_crates else []),
         "",
@@ -535,11 +541,27 @@ def render_spec(
         "",
         *(comment + [""] if comment else []),
         *(x for sec, _, _, _ in rendered for x in sec),
+        *(x for b in extra for x in [
+            f"%package {b.name}",
+            f"Summary:        {summary} ({b.name} build)",
+            "",
+            f"%description {b.name}",
+            f"{summary}, built with{b.flags}. Executables: {', '.join(f'{x}-{b.name}' for x in bins)}.",
+            "",
+        ]),
         "%prep",
-        "%autosetup -p1" + (" -a1" if vendor else ""),
-        "%cargo_prep" + (" -v vendor" if vendor else ""),
-        *(["# brp-mangle-shebangs aborts on +x scripts in vendored crates",
-           "find vendor/ -type f -exec chmod -x {} \\;"] if vendor else []),
+        *(["%autosetup -N", "# a tree per variant, each with its own patched manifests, Cargo.lock and vendor/",
+           *(f"cp -a . {b.dir}" for b in extra)] if builds else
+          ["%autosetup -p1" + (" -a1" if vendor else ""), "%cargo_prep" + (" -v vendor" if vendor else "")]),
+        *(x for b in builds or [] for x in in_dir(b, [
+            f"# {b.name or 'main'} build",
+            *([f"patch -p1 -i %{{SOURCE{b.patch_n}}}"] if b.patch else []),
+            f"tar -xJf %{{SOURCE{b.vendor_n}}}",
+            "%cargo_prep -v vendor",
+        ])),
+        *(["# brp-mangle-shebangs aborts on +x scripts in vendored crates"] if vendor else []),
+        *(x for b in builds or [] for x in in_dir(b, ["find vendor/ -type f -exec chmod -x {} \\;"])),
+        *(["find vendor/ -type f -exec chmod -x {} \\;"] if vendor and not builds else []),
         "",
     ]
     if not vendor:  # vendored crates need no BuildRequires, and the macro must not be used
@@ -553,12 +575,16 @@ def render_spec(
             "%endif",
             "",
         ]
-    lines += [
-        "%build",
-        f"%cargo_build{flags}{args}",
-        f"%{{cargo_license_summary{flags}}}",
-        f"%{{cargo_license{flags}}} > LICENSE.dependencies",
-    ]
+    lines += ["%build"]
+    for b in builds or [Build("", flags, frozenset())]:
+        lines += in_dir(b, [
+            f"%cargo_build{b.flags}{args}",
+            f"%{{cargo_license_summary{b.flags}}}",
+            f"%{{cargo_license{b.flags}}} > LICENSE.dependencies",
+            *(vendor_manifest_lines(scope, system_crates) if vendor else []),
+        ])
+        if b.name:  # %license takes files of the main tree only
+            lines += [f"install -Dpm 0644 {b.dir}/{f} variants/{b.name}/{f}" for f in ("LICENSE.dependencies", "cargo-vendor.txt")]
     if cmake:
         lines += [
             f"# the CMake subproject {cmake.dir}",
@@ -568,27 +594,10 @@ def render_spec(
             "%cmake_build",
         ]
     lines += [x for g in groups for x in g.build]
-    if vendor:
-        lines += [
-            "%cargo_vendor_manifest",
-            "# bundled(crate()) only for what the executables link (no dev-dependencies, no other platforms)",
-            f"cargo tree {scope or '--workspace'} --locked -e normal,build --prefix none \\",
-            "    | awk 'NF>=2 && $2 ~ /^v[0-9]/ { print $1 \" \" $2 }' | sort -u > cargo-linked.txt",
-            "awk 'NR==FNR { keep[$1 \" \" $2] = 1; next } ($1 \" \" $2) in keep' \\",
-            "    cargo-linked.txt cargo-vendor.txt > cargo-vendor.txt.filtered",
-            "mv -f cargo-vendor.txt.filtered cargo-vendor.txt && rm -f cargo-linked.txt",
-        ]
-        if system_crates:
-            lines += [
-                "# not bundled where this buildroot ships the crate at the locked version",
-                "while read -r _name _ver _cksum; do",
-                "    if [ -d \"%{cargo_registry}/${_name}-${_ver}\" ]; then",
-                "        sed -i \"/^${_name} v${_ver}\\$/d\" cargo-vendor.txt",
-                "    fi",
-                "done < %{SOURCE10}",
-            ]
-    lines += ["", "%install", *(x for _, ins, _, _ in rendered for x in ins), *(["%cmake_install"] if cmake else []),
-              "", "%check", f"%cargo_test{flags}{args}", *(["%ctest"] if cmake and cmake.tests else []),
+    lines += ["", "%install", *(x for _, ins, _, _ in rendered for x in ins),
+              *(f"install -Dpm 0755 {b.dir}/target/rpm/{x} %{{buildroot}}%{{_bindir}}/{x}-{b.name}" for b in extra for x in bins), *(["%cmake_install"] if cmake else []),
+              "", "%check", *(x for b in builds or [Build("", flags, frozenset())] for x in in_dir(b, [f"%cargo_test{b.flags}{args}"])),
+              *(["%ctest"] if cmake and cmake.tests else []),
               *(x for g in groups for x in g.check), ""]
     for g, (_, _, files, _) in zip(groups, rendered):
         lines += [
@@ -604,10 +613,49 @@ def render_spec(
               if cmake and g is groups[0] else []),
             "",
         ]
+    for b in extra:
+        lines += [
+            f"%files {b.name}",
+            *(f"%license {f}" for f in license_files),
+            f"%license variants/{b.name}/LICENSE.dependencies",
+            f"%license variants/{b.name}/cargo-vendor.txt",
+            *(f"%{{_bindir}}/{x}-{b.name}" for x in bins),
+            "",
+        ]
     for _, _, _, sc in rendered:
         lines += sc
     lines += ["%changelog", "%autochangelog", ""]
     return "\n".join(lines)
+
+
+Build = variants.Build
+
+
+def in_dir(b: Build, body: list[str]) -> list[str]:
+    """The lines run in the tree of build b."""
+    return body if not b.name else [f"pushd {b.dir}", *body, "popd"]
+
+
+def vendor_manifest_lines(scope: str, system_crates: bool) -> list[str]:
+    lines = [
+        "%cargo_vendor_manifest",
+        "# bundled(crate()) only for what the executables link (no dev-dependencies, no other platforms)",
+        f"cargo tree {scope or '--workspace'} --locked -e normal,build --prefix none \\",
+        "    | awk 'NF>=2 && $2 ~ /^v[0-9]/ { print $1 \" \" $2 }' | sort -u > cargo-linked.txt",
+        "awk 'NR==FNR { keep[$1 \" \" $2] = 1; next } ($1 \" \" $2) in keep' \\",
+        "    cargo-linked.txt cargo-vendor.txt > cargo-vendor.txt.filtered",
+        "mv -f cargo-vendor.txt.filtered cargo-vendor.txt && rm -f cargo-linked.txt",
+    ]
+    if system_crates:
+        lines += [
+            "# not bundled where this buildroot ships the crate at the locked version",
+            "while read -r _name _ver _cksum; do",
+            "    if [ -d \"%{cargo_registry}/${_name}-${_ver}\" ]; then",
+            "        sed -i \"/^${_name} v${_ver}\\$/d\" cargo-vendor.txt",
+            "    fi",
+            "done < %{SOURCE10}",
+        ]
+    return lines
 
 
 def system_crates_manifest(root: Path, refresh: bool, target: str | None) -> list[str]:
@@ -642,6 +690,61 @@ def not_shipped(root: Path, pkg: dict, binary: str) -> bool:
     """An executable of an examples package or a benchmark: not a deliverable unless --bin names it."""
     rel = Path(pkg["manifest_path"]).resolve().parent.relative_to(root.resolve())
     return bool(PRUNE & set(rel.parts)) or bool(re.search(r"bench", binary))
+
+
+def plan_builds(args, members: list[dict], bin_pkgs: list[str], name: str, version: str) -> list[Build] | None:
+    """The main build and one per --variant, with the optional Git dependencies each does not enable. None when
+    the project needs neither: no variants and nothing to prune."""
+    if args.variant and not args.vendor:
+        util.die("--variant needs --vendor: each variant vendors its own crates")
+    opt_git = variants.optional_git(members)
+    if not args.vendor or not (args.variant or opt_git):
+        return None
+    base = args.features or []
+    specs = [("", [], False)] + [variants.parse_variant(v) for v in args.variant or []]
+    names = [s[0] for s in specs]
+    if len(set(names)) != len(names) or not all(re.fullmatch(r"\w+", n) for n in names[1:]):
+        util.die(f"--variant names must be distinct words: {', '.join(names[1:])}")
+    builds = []
+    for vname, vfeats, vnd in specs:
+        feats, nd = base + vfeats, args.no_default_features or vnd
+        enabled = opt_git if args.all_features else variants.enabled_git(members, bin_pkgs, feats, nd)
+        builds.append(Build(vname, feature_flags(args.all_features, nd, feats), frozenset(opt_git - enabled)))
+    return builds
+
+
+def make_trees(builds: list[Build], root: Path, members: list[dict], pkg_dir: Path, bin_pkgs: list[str], name: str, version: str) -> str | None:
+    """Write the patch and the vendor tarball of each distinct tree (named in the builds); the License of them all."""
+    done: dict = {}
+    lics: list[str] = []
+    for b in builds:
+        tag = b.name or "main"
+        if b.drop not in done:
+            n = len(done)
+            done[b.drop] = (n, f"%{{name}}-%{{version}}-vendor{'-' + b.name if b.name else ''}.tar.xz",
+                            f"%{{name}}-prune-{tag}.patch" if b.drop else None)
+        n, b.vendor, b.patch = done[b.drop]
+        b.vendor_n, b.patch_n = 1 + n, 20 + n
+    seen = set()
+    with tempfile.TemporaryDirectory() as tmp:
+        for b in builds:
+            tree = root
+            if b.drop:
+                tree = Path(tmp) / (b.name or "main")
+                patch = variants.pruned_tree(root, members, b.drop, tree)
+                dropped = ", ".join(sorted(f"{k} of {p}" for p, k in b.drop))
+                util.info(f"   {b.name or 'main'}: pruned {dropped}")
+                if b.vendor not in seen:
+                    (pkg_dir / b.patch.replace("%{name}", name)).write_text(patch)
+            lic = regen.license_summary(tree, regen.cargo_feature_flags(b.flags.split()), bin_pkgs)
+            if lic:
+                lics += top_level_terms(lic)
+            if b.vendor not in seen:
+                seen.add(b.vendor)
+                dest = pkg_dir / b.vendor.replace("%{name}", name).replace("%{version}", version)
+                make_vendor_tarball(tree / "Cargo.toml", dest)
+                util.info(f"   wrote {dest}")
+    return " AND ".join(sorted(set(lics))) if lics else None
 
 
 def cmd_project(args) -> None:
@@ -682,6 +785,10 @@ def cmd_project(args) -> None:
     scope = " ".join(f"-p {p}" for p in bin_pkgs) if args.bin else "--workspace" if len(members) > 1 else ""
     util.info(f"== {name} {version}: {', '.join(sorted(bins))}")
     lic = regen.license_summary(manifest.parent, regen.cargo_feature_flags(flags.split()), bin_pkgs)
+    builds = plan_builds(args, list(members.values()), bin_pkgs, name, version)
+    if builds:
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        lic = make_trees(builds, root, list(members.values()), pkg_dir, bin_pkgs, name, version) or lic
     summary = args.summary or summary_of(first.get("description"))
     url = args.url or first.get("repository") or first.get("homepage")
     source_license = first.get("license")
@@ -733,6 +840,7 @@ def cmd_project(args) -> None:
         cmake=cmake,
         native=native,
         native_unknown=native_unknown,
+        builds=builds,
     )
     pkg_dir.mkdir(parents=True, exist_ok=True)
     spec_path.write_text(spec)
@@ -744,13 +852,15 @@ def cmd_project(args) -> None:
         f"{d['name']} ({'optional, ' if d.get('optional') else ''}in {p['name']})"
         for p in members.values() for d in p["dependencies"] if str(d.get("source") or "").startswith("git+")
     })
-    if git:
+    if git and builds:
+        util.info(f"   Git dependencies the builds do not enable are pruned by patches: {', '.join(git)}")
+    elif git:
         util.action(
             f"{name}: dependencies from Git repositories ({', '.join(git)}) cannot be built from Fedora's crates, "
             "and two forks of one crate make 'cargo vendor' fail: remove them (and the features that use them) "
-            "in a patch applied in %prep, then update Cargo.lock"
+            "in a patch applied in %prep, then update Cargo.lock (--vendor prunes the optional ones)"
         )
-    if args.vendor:
+    if args.vendor and not builds:
         tarball = pkg_dir / f"{name}-{version}-vendor.tar.xz"
         make_vendor_tarball(manifest, tarball)
         util.info(f"   wrote {tarball}")

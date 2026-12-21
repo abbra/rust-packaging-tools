@@ -1179,3 +1179,15 @@ adopted package, `dist-git` then prepares the Fedora update.
   `GIT` / `ALTREG`, not looked up on crates.io.
 - crates.io is queried at most once per second (crawler policy). Responses are
   cached, so the first `resolve` of a large tree is the slowest.
+
+
+### Build variants (`rust-deps project --vendor --variant NAME[=-n,F,G]`)
+
+`Cargo.lock` holds every optional dependency, so a project with optional Git forks of one crate (for example a ROCm and a SYCL backend of `candle-core`) cannot be vendored in one `cargo vendor` run. With `--vendor`, `project` builds the main build and one build per `--variant` from separate trees:
+
+- It reads which optional Git dependencies each build enables (the build's features, `-n` for no default features, forwarded through `crate/feature` and `dep:` entries) and prunes the others from the manifests and `Cargo.lock` in a copy of the tree. Needs `python3-tomlkit`.
+- Per distinct tree it writes `NAME-prune-V.patch` (applied in `%prep`) and `NAME-VERSION-vendor[-V].tar.xz`.
+- The spec copies the tree per variant, builds each, and ships it as subpackage `-V` with executables `X-V` and its own `cargo-vendor.txt` (`bundled(crate())` Provides) and `LICENSE.dependencies`. `License:` is the union over the builds.
+- Without `--variant`, optional Git dependencies still get pruned for the main build.
+
+Review: variants that need toolchains Fedora lacks (CUDA, oneAPI) cannot build; drop them. A non-optional Git dependency stays and still breaks `cargo vendor`.

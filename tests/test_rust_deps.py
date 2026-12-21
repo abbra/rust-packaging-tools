@@ -3654,7 +3654,7 @@ def project_args(root: Path, project: Path, **kw):
     import argparse
     d = dict(project=project, root=root, name=None, version=None, summary=None, url=None, source=None,
              bin=None, all_features=False, no_default_features=False, features=None, vendor=False, force=False,
-             split=False, target=None, refresh=False, cmake=None)
+             split=False, target=None, refresh=False, cmake=None, variant=None)
     return argparse.Namespace(**{**d, **kw})
 
 
@@ -3845,3 +3845,31 @@ def test_examples_and_benchmarks_are_not_shipped_by_default(tmp_path):
     assert rd.nocrate.not_shipped(tmp_path, ex, "chat")
     assert rd.nocrate.not_shipped(tmp_path, app, "topk_bench")
     assert not rd.nocrate.not_shipped(tmp_path, app, "appd")
+
+
+def _pkg(name, deps=(), features=None):
+    return {"name": name, "features": features or {}, "dependencies": [
+        {"name": d[0], "rename": None, "optional": d[1], "kind": None, "uses_default_features": True, "features": [],
+         "source": "git+https://x/y" if d[2] else None}
+        for d in deps]}
+
+
+def test_variant_enables_only_its_own_git_forks():
+    from rust_deps import variants
+    core = _pkg("core", [("fa", True, True), ("fb", True, True), ("plain", False, False)],
+                {"default": [], "a": ["dep:fa"], "b": ["fb"]})
+    app = _pkg("app", [("core", False, False)], {"default": [], "a": ["core/a"], "b": ["core/b"]})
+    members = [core, app]
+    assert variants.optional_git(members) == {("core", "fa"), ("core", "fb")}
+    assert variants.enabled_git(members, ["app"], [], False) == set()
+    assert variants.enabled_git(members, ["app"], ["a"], True) == {("core", "fa")}
+    assert variants.enabled_git(members, ["app"], ["b"], True) == {("core", "fb")}
+    assert variants.parse_variant("rocm=-n,rocm,x") == ("rocm", ["rocm", "x"], True)
+    assert variants.parse_variant("sycl") == ("sycl", ["sycl"], False)
+
+
+def test_pruned_manifest_loses_dependency_and_feature_entries():
+    from rust_deps import variants
+    text = '[dependencies]\nfa = { git = "https://x/y", optional = true }\nok = "1"\n[features]\na = ["dep:fa", "ok"]\nb = ["fa/x"]\n'
+    out = variants._edit_manifest(text, {"fa"})
+    assert "fa" not in out.replace("fa/x", "") and 'ok = "1"' in out and '["ok"]' in out and "b = []" in out
