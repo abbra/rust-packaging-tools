@@ -1043,10 +1043,14 @@ macros: `%cmake -S DIR`, `%cmake_build`, `%cmake_install`, and `%ctest` when
 its `CMakeLists.txt` has tests. BuildRequires come from `project()` (gcc,
 gcc-c++) and `pkg_check_modules()` (`pkgconfig(...)`); `option()` defaults and
 `find_package()` calls are listed as comments, since `-D` arguments and the
-packages behind `find_package` need a decision. The `install(TARGETS ...)`
-destinations are listed as comments above the main `%files`, which the
-packager completes. One CMake subproject per spec (the macros share a build
-directory).
+packages behind `find_package` need a decision. The tool configures, builds
+and installs the subproject into a temporary `DESTDIR` (prefix `/usr`,
+`lib64`) and writes the installed files into the main `%files` with the path
+macros (`/etc` files as `%config(noreplace)`), so no "unpackaged file" error
+is left. That needs the subproject's development packages on the host; when
+the trial fails, the `install(TARGETS ...)` destinations are listed as a
+FIXME comment instead. Move files to subpackages by hand. One CMake
+subproject per spec (the macros share a build directory).
 
 `--vendor` is the last resort for crates Fedora lacks: it runs `cargo vendor`
 into `<name>-<version>-vendor.tar.xz` (Source1) and writes the vendored form
