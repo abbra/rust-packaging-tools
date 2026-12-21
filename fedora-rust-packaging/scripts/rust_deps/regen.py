@@ -253,7 +253,7 @@ def license_summary(
             "--target=all",
             "--prefix=none",
             "--format",
-            "# {l}",
+            "{p} # {l}",
             *args,
         ],
         cwd=src,
@@ -264,12 +264,14 @@ def license_summary(
         return None
     licenses = set()
     for ln in res.stdout.splitlines():
-        if not ln.startswith("# "):
+        pkg, sep, lic = ln.partition(" # ")
+        if not sep:
             continue
-        lic = ln.removeprefix("# ").removesuffix(" (*)").strip()
+        lic = lic.removesuffix(" (*)").strip()
         lic = re.sub(r"\s*/\s*", " OR ", lic)  # "MIT/Apache-2.0" and "MIT / Apache-2.0"
-        if not lic:
-            return None  # a crate with only a license-file: needs a look
+        if not lic:  # a crate with only a license-file, or none: needs a look
+            util.info(f"   {pkg.split()[0]}: no license expression")
+            return None
         if (
             " OR " in lic and "(" not in lic and " AND " not in lic
         ):  # MIT OR Apache-2.0 == Apache-2.0 OR MIT

@@ -638,6 +638,12 @@ def make_vendor_tarball(manifest: Path, dest: Path) -> None:
             util.die(f"tar failed:\n{res.stderr}")
 
 
+def not_shipped(root: Path, pkg: dict, binary: str) -> bool:
+    """An executable of an examples package or a benchmark: not a deliverable unless --bin names it."""
+    rel = Path(pkg["manifest_path"]).resolve().parent.relative_to(root.resolve())
+    return bool(PRUNE & set(rel.parts)) or bool(re.search(r"bench", binary))
+
+
 def cmd_project(args) -> None:
     manifest = resolver.manifest_file(args.project)
     meta = resolver.cargo_metadata(manifest)
@@ -648,8 +654,15 @@ def cmd_project(args) -> None:
         t["name"]: p
         for p in members.values()
         for t in p["targets"]
-        if "bin" in t["kind"] and (not args.bin or t["name"] in args.bin)
+        if "bin" in t["kind"] and (t["name"] in args.bin if args.bin else not not_shipped(root, p, t["name"]))
     }
+    if not args.bin:
+        skipped = sorted(
+            t["name"] for p in members.values() for t in p["targets"]
+            if "bin" in t["kind"] and not_shipped(root, p, t["name"])
+        )
+        if skipped:
+            util.info(f"   not shipped by default (examples and benchmarks; --bin NAME ships one): {', '.join(skipped)}")
     if not bins:
         util.die(f"{root}: no executable targets" + (f" named {', '.join(args.bin)}" if args.bin else "")
                  + "; a library-only project is packaged as crates (rust-deps init)")
@@ -727,6 +740,16 @@ def cmd_project(args) -> None:
     if system:
         (pkg_dir / "system-crates.txt").write_text("\n".join(system) + "\n")
         util.info(f"   wrote system-crates.txt: {len(system)} crates Fedora ships at the locked version")
+    git = sorted({
+        f"{d['name']} ({'optional, ' if d.get('optional') else ''}in {p['name']})"
+        for p in members.values() for d in p["dependencies"] if str(d.get("source") or "").startswith("git+")
+    })
+    if git:
+        util.action(
+            f"{name}: dependencies from Git repositories ({', '.join(git)}) cannot be built from Fedora's crates, "
+            "and two forks of one crate make 'cargo vendor' fail: remove them (and the features that use them) "
+            "in a patch applied in %prep, then update Cargo.lock"
+        )
     if args.vendor:
         tarball = pkg_dir / f"{name}-{version}-vendor.tar.xz"
         make_vendor_tarball(manifest, tarball)
