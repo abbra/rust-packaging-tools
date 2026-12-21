@@ -198,6 +198,7 @@ class CMakeSub:
     installs: list[str] = field(default_factory=list)  # "target -> %{_libdir}/dir"
     hints: list[str] = field(default_factory=list)  # find_package() calls that need a decision
     tests: bool = False
+    files: list[str] | None = None  # %files lines found by a trial install; None: not tried or failed
 
 
 CMAKE_DIRS = {"LIBDIR": "%{_libdir}", "BINDIR": "%{_bindir}", "SBINDIR": "%{_sbindir}", "LIBEXECDIR": "%{_libexecdir}",
@@ -227,6 +228,45 @@ def cmake_info(root: Path, rel: str) -> CMakeSub:
         installs += [f"{t} -> {where}" for t in tgts.split() if t not in ("LIBRARY", "RUNTIME", "ARCHIVE", "EXPORT", "FRAMEWORK", "BUNDLE", "PUBLIC_HEADER")]
     tests = bool(re.search(r"\b(enable_testing|add_test)\s*\(", text, re.I))
     return CMakeSub(rel, sorted(reqs), options, installs, hints, tests)
+
+
+# installed path prefix -> macro, longest first
+INSTALL_DIRS = (("/usr/share/man", "%{_mandir}"), ("/usr/share", "%{_datadir}"), ("/usr/lib64", "%{_libdir}"),
+                ("/usr/libexec", "%{_libexecdir}"), ("/usr/bin", "%{_bindir}"), ("/usr/sbin", "%{_sbindir}"),
+                ("/usr/include", "%{_includedir}"), ("/usr/lib", "%{_prefix}/lib"), ("/etc", "%{_sysconfdir}"),
+                ("/var/lib", "%{_sharedstatedir}"))
+
+
+def files_entry(path: str) -> str:
+    """A %files line for an installed path (/etc files are configuration)."""
+    for prefix, macro in INSTALL_DIRS:
+        if path == prefix or path.startswith(prefix + "/"):
+            line = macro + path[len(prefix):]
+            return f"%config(noreplace) {line}" if prefix == "/etc" else line
+    return path
+
+
+def cmake_trial_install(root: Path, sub: CMakeSub) -> list[str] | None:
+    """Configure, build and install the subproject into a temporary DESTDIR: the %files lines of what it ships.
+    None when it does not configure (a development package is missing) or build."""
+    with tempfile.TemporaryDirectory() as tmp:
+        build, dest = Path(tmp) / "build", Path(tmp) / "dest"
+        steps = (
+            ["cmake", "-S", str(root / sub.dir), "-B", str(build), "-DCMAKE_INSTALL_PREFIX=/usr",
+             "-DCMAKE_INSTALL_LIBDIR=lib64", "-DCMAKE_INSTALL_SYSCONFDIR=/etc"],
+            ["cmake", "--build", str(build)],
+            ["cmake", "--install", str(build)],
+        )
+        for step in steps:
+            res = util.run(step, capture_output=True, env={**os.environ, "DESTDIR": str(dest)})
+            if res.returncode:
+                util.info(f"   {sub.dir}: '{' '.join(step[:2])}' failed, no file list: {res.stderr.strip().splitlines()[-1:] or ''}")
+                return None
+        return sorted(
+            files_entry("/" + str(f.relative_to(dest)))
+            for f in dest.rglob("*")
+            if f.is_file() or f.is_symlink()
+        )
 
 
 def render_spec(
@@ -348,8 +388,10 @@ def render_spec(
             *(["%license cargo-vendor.txt"] if vendor else []),
             *(f"%doc {f}" for f in doc_files if not g.suffix),
             *files,
-            *(["# FIXME: list what %%cmake_install ships (install() in CMakeLists.txt):",
-               *(f"#   {i}".replace("%", "%%") for i in cmake.installs or ["(nothing found)"])] if cmake and g is groups[0] else []),
+            *((cmake.files if cmake.files is not None else
+               ["# FIXME: list what %%cmake_install ships (install() in CMakeLists.txt):",
+                *(f"#   {i}".replace("%", "%%") for i in cmake.installs or ["(nothing found)"])])
+              if cmake and g is groups[0] else []),
             "",
         ]
     for _, _, _, sc in rendered:
@@ -437,6 +479,7 @@ def cmd_project(args) -> None:
         if not (root / args.cmake / "CMakeLists.txt").is_file():
             util.die(f"{root / args.cmake}: no CMakeLists.txt (--cmake takes a directory of the project)")
         cmake = cmake_info(root, args.cmake)
+        cmake.files = cmake_trial_install(root, cmake)
     system = system_crates_manifest(root, args.refresh, args.target) if args.vendor else []
     spec = render_spec(
         name=name,
@@ -476,7 +519,10 @@ def cmd_project(args) -> None:
     else:
         util.info(f"   dependencies: 'rust-deps workspace {root}' says which crates Fedora lacks")
     if cmake:
-        util.action(f"{name}: list the files of {cmake.dir} in %files, and check its BuildRequires and options")
+        util.action(
+            f"{name}: check {cmake.dir}'s BuildRequires and options"
+            + (f"; its {len(cmake.files)} installed files are in %files" if cmake.files is not None
+               else "; its files could not be found: list them in %files"))
     elif found.get("cmake"):
         util.info(f"   CMake subprojects: {', '.join(found['cmake'])} (--cmake DIR builds one)")
     if args.split:

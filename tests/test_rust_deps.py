@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import ast
 import json
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -3755,3 +3756,23 @@ def test_cmake_info_reads_requires_options_and_install_destinations(tmp_path):
     assert "BuildRequires:  pkgconfig(libnm)" in spec and "%cmake -S plug\n%cmake_build" in spec
     assert "%install\ninstall -Dpm 0755 target/rpm/t -t %{buildroot}%{_bindir}\n%cmake_install" in spec
     assert "%ctest" in spec and "#   plugin -> %%{_libdir}/NetworkManager" in spec
+
+
+@pytest.mark.skipif(not (shutil.which("cmake") and shutil.which("cc")), reason="needs cmake and a C compiler")
+def test_cmake_trial_install_lists_installed_files(tmp_path):
+    d = tmp_path / "c"
+    d.mkdir()
+    (d / "CMakeLists.txt").write_text(
+        'cmake_minimum_required(VERSION 3.10)\nproject(p C)\ninclude(GNUInstallDirs)\n'
+        'add_library(plug MODULE plug.c)\ninstall(TARGETS plug LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/sub")\n'
+        'install(FILES p.conf DESTINATION "${CMAKE_INSTALL_SYSCONFDIR}")\n')
+    (d / "plug.c").write_text("int f(void){return 1;}\n")
+    (d / "p.conf").write_text("x\n")
+    sub = rd.nocrate.cmake_info(tmp_path, "c")
+    assert rd.nocrate.cmake_trial_install(tmp_path, sub) == [
+        "%config(noreplace) %{_sysconfdir}/p.conf", "%{_libdir}/sub/libplug.so"]
+    sub.files = ["%{_libdir}/sub/libplug.so"]
+    spec = rd.nocrate.render_spec(name="t", version="1", summary="s", description="d", source_license="MIT",
+                                  license_summary="MIT", url="u", source="src", bins=["t"],
+                                  license_files=["LICENSE"], doc_files=[], cmake=sub)
+    assert "%{_bindir}/t\n%{_libdir}/sub/libplug.so\n" in spec and "FIXME" not in spec
