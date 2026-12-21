@@ -3776,3 +3776,23 @@ def test_cmake_trial_install_lists_installed_files(tmp_path):
                                   license_summary="MIT", url="u", source="src", bins=["t"],
                                   license_files=["LICENSE"], doc_files=[], cmake=sub)
     assert "%{_bindir}/t\n%{_libdir}/sub/libplug.so\n" in spec and "FIXME" not in spec
+
+
+def test_artifacts_get_installed_and_selinux_gets_a_subpackage(tmp_path):
+    for rel in ("sel/m.te", "sel/m.fc", "d/a.desktop", "meta/a.metainfo.xml", "udev/90-a.rules", "doc/a.1",
+                "misc/x.rules", "completions/a.bash"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("x\n")
+    found = rd.nocrate.deliverables(tmp_path, [])
+    groups = rd.nocrate.apply_artifacts([rd.nocrate.Group("", "s", bins=["a"])], "a", found, None)
+    spec = rd.nocrate.render_spec(name="a", version="1", summary="s", description="d", source_license="MIT",
+                                  license_summary="MIT", url="u", source="src", bins=["a"],
+                                  license_files=["LICENSE"], doc_files=[], groups=groups)
+    for want in ("%global selinuxtype targeted", "BuildRequires:  selinux-policy-devel", "make -C sel -f ",
+                 "%package selinux", "BuildArch:      noarch", "%selinux_modules_install -s %{selinuxtype}",
+                 "%selinux_modules_uninstall -s %{selinuxtype} m", "%selinux_relabel_post",
+                 "desktop-file-install --dir=%{buildroot}%{_datadir}/applications d/a.desktop",
+                 "desktop-file-validate", "BuildRequires:  libappstream-glib", "%{_udevrulesdir}/90-a.rules",
+                 "%{_mandir}/man1/a.1*", "%{_datadir}/bash-completion/completions/a.bash"):
+        assert want in spec, want
+    assert "misc/x.rules" not in spec.split("%prep")[1]  # a .rules file in no known directory is left alone

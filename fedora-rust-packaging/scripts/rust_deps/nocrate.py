@@ -64,8 +64,13 @@ DELIVERABLE_KINDS = (
     (re.compile(r"\.(service|socket|timer)$"), "unit", "systemd unit"),
     (re.compile(r"(\.sysusers|^sysusers\.conf)$"), "sysusers", "sysusers.d file"),
     (re.compile(r"(\.tmpfiles|^tmpfiles\.conf)$"), "tmpfiles", "tmpfiles.d file"),
-    (re.compile(r"\.desktop$"), "desktop", "desktop entry (needs desktop-file-validate; likely a GUI subpackage)"),
-    (re.compile(r"\.(te|fc)$"), "selinux", "SELinux policy source (needs selinux-policy-devel and scriptlets)"),
+    (re.compile(r"\.desktop$"), "desktop", "desktop entry (installed with desktop-file-install and validated)"),
+    (re.compile(r"\.(te|fc|if)$"), "selinux", "SELinux policy module (built with selinux-policy-devel, own -selinux subpackage)"),
+    (re.compile(r"\.(metainfo|appdata)\.xml$"), "metainfo", "AppStream metadata (installed and validated)"),
+    (re.compile(r"\.policy$"), "polkit-policy", "polkit action (installed under polkit-1/actions)"),
+    (re.compile(r"\.rules$"), "rules", "udev or polkit rules (installed by the directory it sits in)"),
+    (re.compile(r"\.bash$|\.fish$|^_[A-Za-z]"), "completion", "shell completion (installed when it sits in a completions directory)"),
+    (re.compile(r"(^|[-_.])logrotate([-_.]|$)"), "logrotate", "logrotate configuration (%%config(noreplace))"),
     (re.compile(r"\.(toml|conf|ini|yaml|json)\.example$"), "config", "sample configuration (%%config(noreplace) under /etc)"),
     (re.compile(r"\.[1-8]$"), "man", "man page"),
     (re.compile(r"^(book\.toml|mkdocs\.yml)$"), "docs", "documentation source"),
@@ -82,6 +87,12 @@ class Group:
     units: list[str] = field(default_factory=list)  # source paths, relative to the project root
     sysusers: str | None = None
     tmpfiles: str | None = None
+    selinux: list[str] = field(default_factory=list)  # .te sources; .fc and .if beside them are used when present
+    requires: list[str] = field(default_factory=list)  # BuildRequires
+    build: list[str] = field(default_factory=list)  # %build lines
+    install: list[str] = field(default_factory=list)  # extra %install lines
+    files: list[str] = field(default_factory=list)  # extra %files lines
+    check: list[str] = field(default_factory=list)  # %check lines
 
 
 def classify_bin(name: str) -> str:
@@ -133,6 +144,84 @@ def deliverables_comment(bins: dict[str, str], found: dict[str, list[str]]) -> l
     return out
 
 
+def artifact_lines(kind: str, path: str) -> tuple[list[str], list[str], list[str], list[str]] | None:
+    """(BuildRequires, %install, %files, %check) lines for a file that has one right place, else None."""
+    name, parent = Path(path).name, Path(path).parent.as_posix().lower()
+    buildroot = "%{buildroot}"
+
+    def plain(dest: str, files: str | None = None, mode: str = "0644"):
+        return [], [f"install -Dpm {mode} {path} {buildroot}{dest}/{name}"], [files or f"{dest}/{name}"], []
+
+    if kind == "desktop":
+        d = "%{_datadir}/applications"
+        return (["desktop-file-utils"], [f"desktop-file-install --dir={buildroot}{d} {path}"], [f"{d}/{name}"],
+                [f"desktop-file-validate {buildroot}{d}/{name}"])
+    if kind == "metainfo":
+        d = "%{_metainfodir}"
+        return (["libappstream-glib"], [f"install -Dpm 0644 {path} {buildroot}{d}/{name}"], [f"{d}/{name}"],
+                [f"appstream-util validate-relax --nonet {buildroot}{d}/{name}"])
+    if kind == "polkit-policy":
+        return plain("%{_datadir}/polkit-1/actions")
+    if kind == "rules":
+        if "udev" in parent:
+            return plain("%{_udevrulesdir}")
+        if "polkit" in parent:
+            return plain("%{_datadir}/polkit-1/rules.d")
+        return None
+    if kind == "completion":
+        if "complet" not in parent:
+            return None
+        if name.endswith(".bash"):
+            return plain("%{_datadir}/bash-completion/completions", None)
+        if name.endswith(".fish"):
+            return plain("%{_datadir}/fish/vendor_completions.d")
+        return plain("%{_datadir}/zsh/site-functions") if name.startswith("_") else None
+    if kind == "logrotate":
+        return ([], [f"install -Dpm 0644 {path} {buildroot}%{{_sysconfdir}}/logrotate.d/%{{name}}"],
+                ["%config(noreplace) %{_sysconfdir}/logrotate.d/%{name}"], [])
+    if kind == "man" and (m := re.search(r"\.([1-8])$", name)):
+        d = f"%{{_mandir}}/man{m.group(1)}"
+        return [], [f"install -Dpm 0644 {path} {buildroot}{d}/{name}"], [f"{d}/{name}*"], []
+    return None
+
+
+def selinux_group(name: str, modules: list[str]) -> Group:
+    """The -selinux subpackage (Fedora's SELinux policy module packaging): build with the devel Makefile,
+    install the compressed module, load and relabel in scriptlets."""
+    g = Group("-selinux", f"SELinux policy module of {name}", selinux=modules)
+    g.requires = ["selinux-policy-devel", "bzip2"]
+    pkgs = "%{_datadir}/selinux/packages/%{selinuxtype}"
+    for te in modules:
+        mod, d = Path(te).stem, Path(te).parent.as_posix()
+        g.build += [f"make -C {d} -f %{{_datadir}}/selinux/devel/Makefile {mod}.pp", f"bzip2 -9 {d}/{mod}.pp"]
+        g.install.append(f"install -Dpm 0644 {d}/{mod}.pp.bz2 %{{buildroot}}{pkgs}/{mod}.pp.bz2")
+        g.files.append(f"{pkgs}/{mod}.pp.bz2")
+    return g
+
+
+def apply_artifacts(groups: list[Group], name: str, found: dict[str, list[str]], skip_dir: str | None) -> list[Group]:
+    """Give the main package the files with one right place, and add a -selinux package for policy modules.
+    skip_dir: a CMake subproject, whose own install rules ship its files."""
+    main = groups[0]
+
+    def inside(path: str) -> bool:
+        return bool(skip_dir) and (path == skip_dir or path.startswith(skip_dir.rstrip("/") + "/"))
+
+    for kind, paths in found.items():
+        for path in paths:
+            if inside(path):
+                continue
+            if (lines := artifact_lines(kind, path)) is None:
+                continue
+            req, ins, files, chk = lines
+            main.requires += [r for r in req if r not in main.requires]
+            main.install += ins
+            main.files += files
+            main.check += chk
+    modules = sorted(t for t in found.get("selinux", []) if t.endswith(".te") and not inside(t))
+    return [*groups, selinux_group(name, modules)] if modules else groups
+
+
 def propose_layout(name: str, summary: str, bins: dict[str, str], found: dict[str, list[str]]) -> list[Group]:
     """Main (clients), -server (daemons plus their units/sysusers/tmpfiles) and -tools."""
     groups = {"main": Group("", summary)}
@@ -165,13 +254,17 @@ def render_group(g: Group, split: bool) -> tuple[list[str], list[str], list[str]
     if g.tmpfiles:
         install.append(f"%tmpfiles_create_package %{{name}} {g.tmpfiles}")
         files.append("%{_tmpfilesdir}/%{name}.conf")
+    install += g.install
+    files += g.files
     if not g.suffix:
         return [], install, files, []
     sfx = g.suffix.removeprefix("-")
     section = [
         f"%package {sfx}",
         f"Summary:        {g.summary}",
-        "Requires:       %{name}%{?_isa} = %{version}-%{release}",
+        *(["BuildArch:      noarch", "Requires:       %{name} = %{version}-%{release}",
+           "Requires:       selinux-policy-%{selinuxtype}", "Requires(post): selinux-policy-%{selinuxtype}",
+           "%{?selinux_requires}"] if g.selinux else ["Requires:       %{name}%{?_isa} = %{version}-%{release}"]),
         *(["%{?systemd_requires}"] if g.units else []),
         "",
         f"%description {sfx}",
@@ -185,6 +278,18 @@ def render_group(g: Group, split: bool) -> tuple[list[str], list[str], list[str]
         if g.units
         else []
     )
+    if g.selinux:
+        mods = " ".join(Path(t).stem for t in g.selinux)
+        scriptlets += [
+            f"%pre {sfx}", "%selinux_relabel_pre -s %{selinuxtype}", "",
+            f"%post {sfx}",
+            *(f"%selinux_modules_install -s %{{selinuxtype}} %{{_datadir}}/selinux/packages/%{{selinuxtype}}/{Path(t).stem}.pp.bz2"
+              for t in g.selinux),
+            "",
+            f"%postun {sfx}", "if [ $1 -eq 0 ]; then", f"    %selinux_modules_uninstall -s %{{selinuxtype}} {mods}",
+            "fi", "",
+            f"%posttrans {sfx}", "%selinux_relabel_post -s %{selinuxtype}", "",
+        ]
     return section, install, files, scriptlets
 
 
@@ -298,6 +403,7 @@ def render_spec(
     units = any(g.units for g in groups)
     args = f" -- {scope}" if scope else ""
     lines = [
+        *(["%global selinuxtype targeted", ""] if any(g.selinux for g in groups) else []),
         *(["# --locked: build exactly the versions of Cargo.lock",
            "%global __cargo_common_opts %{?_smp_mflags} --locked", ""] if locked else []),
         f"Name:           {name}",
@@ -321,6 +427,7 @@ def render_spec(
         "BuildRequires:  cargo-rpm-macros",
         *(["BuildRequires:  systemd-rpm-macros"] if units else []),
         *(f"BuildRequires:  {r}" for r in (cmake.requires if cmake else [])),
+        *(f"BuildRequires:  {r}" for r in dict.fromkeys(r for g in groups for r in g.requires)),
         "",
         "%description",
         description,
@@ -359,6 +466,7 @@ def render_spec(
             f"%cmake -S {cmake.dir}",
             "%cmake_build",
         ]
+    lines += [x for g in groups for x in g.build]
     if vendor:
         lines += [
             "%cargo_vendor_manifest",
@@ -379,7 +487,8 @@ def render_spec(
                 "done < %{SOURCE10}",
             ]
     lines += ["", "%install", *(x for _, ins, _, _ in rendered for x in ins), *(["%cmake_install"] if cmake else []),
-              "", "%check", f"%cargo_test{flags}{args}", *(["%ctest"] if cmake and cmake.tests else []), ""]
+              "", "%check", f"%cargo_test{flags}{args}", *(["%ctest"] if cmake and cmake.tests else []),
+              *(x for g in groups for x in g.check), ""]
     for g, (_, _, files, _) in zip(groups, rendered):
         lines += [
             "%files" + (f" {g.suffix.removeprefix('-')}" if g.suffix else ""),
@@ -473,7 +582,9 @@ def cmd_project(args) -> None:
     files = sorted(f.name for f in root.iterdir() if f.is_file())
     found = deliverables(root, list(members.values()))
     bin_to_pkg = {b: p["name"] for b, p in bins.items()}
-    groups = propose_layout(name, summary or "FIXME", bin_to_pkg, found) if args.split else None
+    groups = (propose_layout(name, summary or "FIXME", bin_to_pkg, found) if args.split
+              else [Group("", summary or "FIXME", bins=sorted(bin_to_pkg))])
+    groups = apply_artifacts(groups, name, found, args.cmake)
     cmake = None
     if args.cmake:
         if not (root / args.cmake / "CMakeLists.txt").is_file():
