@@ -1064,6 +1064,12 @@ configuration, documentation sources and `cdylib` targets stay in the
 deliverables comment. Files under the `--cmake` directory are left to its
 install rules.
 
+With `--vendor`, the C libraries the linked `-sys` crates need become
+BuildRequires, read from their Cargo `links` key (`ssl` gives
+`pkgconfig(openssl)`, `z` gives `pkgconfig(zlib)`, ...); `bindgen` gives
+`clang-devel`. A `-sys` crate with an unknown library gets a FIXME comment.
+Without `--vendor` the `crate()-devel` packages bring them.
+
 `--vendor` is the last resort for crates Fedora lacks: it runs `cargo vendor`
 into `<name>-<version>-vendor.tar.xz` (Source1) and writes the vendored form
 (`%cargo_prep -v vendor`, no `%cargo_generate_buildrequires`,

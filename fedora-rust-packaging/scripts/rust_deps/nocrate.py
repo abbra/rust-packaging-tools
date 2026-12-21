@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import json
 import os
 import re
 import tempfile
@@ -374,6 +375,40 @@ def cmake_trial_install(root: Path, sub: CMakeSub) -> list[str] | None:
         )
 
 
+# Cargo "links" value (the C library a -sys crate builds or finds) -> BuildRequires
+NATIVE_LINKS = {
+    "ssl": "pkgconfig(openssl)", "openssl": "pkgconfig(openssl)", "crypto": "pkgconfig(openssl)",
+    "clang": "clang-devel", "z": "pkgconfig(zlib)", "zstd": "pkgconfig(libzstd)", "lzma": "pkgconfig(liblzma)",
+    "bz2": "bzip2-devel", "sqlite3": "pkgconfig(sqlite3)", "git2": "pkgconfig(libgit2)", "curl": "pkgconfig(libcurl)",
+    "pq": "pkgconfig(libpq)", "dbus-1": "pkgconfig(dbus-1)", "udev": "pkgconfig(libudev)", "alsa": "pkgconfig(alsa)",
+    "sodium": "pkgconfig(libsodium)", "pcre2-8": "pkgconfig(libpcre2-8)", "fontconfig": "pkgconfig(fontconfig)",
+    "freetype": "pkgconfig(freetype2)", "gtk-3": "pkgconfig(gtk+-3.0)", "gtk-4": "pkgconfig(gtk4)",
+}
+
+
+def native_requires(manifest: Path, scope: str) -> tuple[list[str], list[str]]:
+    """BuildRequires for the C libraries the linked -sys crates need, from their Cargo 'links' key, and the
+    -sys crates whose library is unknown. bindgen needs libclang. Only crates the build uses (cargo tree)."""
+    res = util.run(
+        ["cargo", "tree", *(scope.split() or ["--workspace"]), "--manifest-path", str(manifest), "--locked",
+         "-e", "normal,build", "--prefix", "none"], capture_output=True)
+    used = {ln.split()[0] for ln in res.stdout.splitlines() if ln.strip()} if res.returncode == 0 else None
+    meta = util.run(["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest)],
+                    capture_output=True)  # resolver.cargo_metadata is --no-deps: no links of dependencies
+    reqs: dict[str, None] = {}
+    unknown: list[str] = []
+    for p in json.loads(meta.stdout)["packages"] if meta.returncode == 0 else []:
+        if used is not None and p["name"] not in used:
+            continue
+        if p["name"] == "bindgen":
+            reqs["clang-devel"] = None
+        elif p.get("links") in NATIVE_LINKS:
+            reqs[NATIVE_LINKS[p["links"]]] = None
+        elif p["name"].endswith("-sys") and p.get("links") and p["name"] not in ("linux-raw-sys", "windows-sys"):
+            unknown.append(f"{p['name']} (links {p['links']})")
+    return list(reqs), sorted(unknown)
+
+
 def render_spec(
     *,
     name: str,
@@ -395,6 +430,8 @@ def render_spec(
     comment: list[str] | None = None,
     groups: list[Group] | None = None,
     cmake: CMakeSub | None = None,
+    native: list[str] | None = None,
+    native_unknown: list[str] | None = None,
 ) -> str:
     lic = " AND\n    ".join(top_level_terms(license_summary))
     groups = groups or [Group("", summary, bins=list(bins))]
@@ -426,8 +463,9 @@ def render_spec(
         "",
         "BuildRequires:  cargo-rpm-macros",
         *(["BuildRequires:  systemd-rpm-macros"] if units else []),
-        *(f"BuildRequires:  {r}" for r in (cmake.requires if cmake else [])),
-        *(f"BuildRequires:  {r}" for r in dict.fromkeys(r for g in groups for r in g.requires)),
+        *(f"BuildRequires:  {r}" for r in dict.fromkeys(
+            [*(cmake.requires if cmake else []), *(native or []), *(r for g in groups for r in g.requires)])),
+        *(f"# FIXME: -sys crate {c}: find its BuildRequires" for c in native_unknown or []),
         "",
         "%description",
         description,
@@ -592,6 +630,8 @@ def cmd_project(args) -> None:
         cmake = cmake_info(root, args.cmake)
         cmake.files = cmake_trial_install(root, cmake)
     system = system_crates_manifest(root, args.refresh, args.target) if args.vendor else []
+    # without --vendor the crate()-devel packages bring the C libraries they link
+    native, native_unknown = native_requires(manifest, scope) if args.vendor else ([], [])
     spec = render_spec(
         name=name,
         version=version,
@@ -612,6 +652,8 @@ def cmd_project(args) -> None:
         comment=deliverables_comment(bin_to_pkg, found),
         groups=groups,
         cmake=cmake,
+        native=native,
+        native_unknown=native_unknown,
     )
     pkg_dir.mkdir(parents=True, exist_ok=True)
     spec_path.write_text(spec)

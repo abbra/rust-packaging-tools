@@ -3796,3 +3796,15 @@ def test_artifacts_get_installed_and_selinux_gets_a_subpackage(tmp_path):
                  "%{_mandir}/man1/a.1*", "%{_datadir}/bash-completion/completions/a.bash"):
         assert want in spec, want
     assert "misc/x.rules" not in spec.split("%prep")[1]  # a .rules file in no known directory is left alone
+
+
+def test_native_requires_come_from_linked_sys_crates(monkeypatch, tmp_path):
+    tree = "app v1\nnative-ossl-sys v0.4.0\nbindgen v0.72.1\nfoo-sys v1\nlinux-raw-sys v1\n"
+    pkgs = [{"name": "native-ossl-sys", "links": "ssl"}, {"name": "bindgen", "links": None},
+            {"name": "foo-sys", "links": "foo"}, {"name": "linux-raw-sys", "links": None},
+            {"name": "zlib-sys", "links": "z"}]  # zlib-sys is not in the tree: another platform's
+    out = lambda cmd: tree if cmd[1] == "tree" else json.dumps({"packages": pkgs})
+    monkeypatch.setattr(rd.nocrate.util, "run",
+                        lambda cmd, **k: type("R", (), {"returncode": 0, "stdout": out(cmd)})())
+    reqs, unknown = rd.nocrate.native_requires(tmp_path / "Cargo.toml", "")
+    assert reqs == ["pkgconfig(openssl)", "clang-devel"] and unknown == ["foo-sys (links foo)"]
