@@ -3654,7 +3654,7 @@ def project_args(root: Path, project: Path, **kw):
     import argparse
     d = dict(project=project, root=root, name=None, version=None, summary=None, url=None, source=None,
              bin=None, all_features=False, no_default_features=False, features=None, vendor=False, force=False,
-             split=False, target=None, refresh=False, cmake=None, variant=None, build_requires=None)
+             split=False, target=None, refresh=False, cmake=None, variant=None, build_requires=None, native_table=None)
     return argparse.Namespace(**{**d, **kw})
 
 
@@ -3875,3 +3875,12 @@ def test_pruned_manifest_loses_dependency_and_feature_entries():
     text = '[dependencies]\nfa = { git = "https://x/y", optional = true }\nok = "1"\n[features]\na = ["dep:fa", "ok"]\nb = ["fa/x"]\n'
     out = variants._edit_manifest(text, {"fa"})
     assert "fa" not in out.replace("fa/x", "") and 'ok = "1"' in out and '["ok"]' in out and "b = []" in out
+
+
+def test_native_table_overlay_replaces_and_removes_entries(tmp_path):
+    ov = tmp_path / "o.toml"
+    ov.write_text('[links]\nssl = "openssl-devel"\nz = ""\n[crates.rocm-rs]\nrequires = []\n'
+                  '[crates.foo]\nrequires = ["foo-devel"]\nenv = { FOO = "1" }\n')
+    links, crates = rd.nocrate.native_table([ov])
+    assert links["ssl"] == "openssl-devel" and "z" not in links and links["zstd"] == "pkgconfig(libzstd)"
+    assert "rocm-rs" not in crates and crates["foo"] == (["foo-devel"], {"FOO": "1"})
