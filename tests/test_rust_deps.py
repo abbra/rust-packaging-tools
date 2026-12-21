@@ -3725,7 +3725,7 @@ def test_split_spec_has_subpackages_scriptlets_and_flags():
     assert "%cargo_build -- --workspace" in spec and "%cargo_test -- --workspace" in spec
     assert "%package server\nSummary:        Srv\nRequires:       %{name}%{?_isa} = %{version}-%{release}" in spec
     assert "%files server\n%license LICENSE\n%license LICENSE.dependencies\n%{_bindir}/xd\n%{_unitdir}/xd.service" in spec
-    assert "%sysusers_create_package %{name} c/x.sysusers" in spec and "%systemd_post xd.service" in spec
+    assert "install -Dpm 0644 c/x.sysusers %{buildroot}%{_sysusersdir}/%{name}.conf" in spec and "%systemd_post xd.service" in spec
     assert "BuildRequires:  systemd-rpm-macros" in spec
 
 
@@ -3808,3 +3808,30 @@ def test_native_requires_come_from_linked_sys_crates(monkeypatch, tmp_path):
                         lambda cmd, **k: type("R", (), {"returncode": 0, "stdout": out(cmd)})())
     reqs, unknown = rd.nocrate.native_requires(tmp_path / "Cargo.toml", "")
     assert reqs == ["pkgconfig(openssl)", "clang-devel"] and unknown == ["foo-sys (links foo)"]
+
+
+def test_split_moves_nm_plugin_and_desktop_launcher_into_packages(tmp_path):
+    g = tmp_path / "desktop"
+    (g / "pkg_gui").mkdir(parents=True)
+    (g / "a-editor").write_text("#!/usr/bin/env python3\n")
+    (g / "pkg_gui" / "__init__.py").write_text("")
+    (g / "a.desktop").write_text("[Desktop Entry]\nExec=a-editor %u\n")
+    (tmp_path / "other.desktop").write_text("[Desktop Entry]\nExec=elsewhere\n")  # no such script here
+    found = {"desktop": ["desktop/a.desktop", "other.desktop"]}
+    groups = rd.nocrate.apply_artifacts([rd.nocrate.Group("", "s")], "a", found, None, tmp_path)
+    gui = groups[1]
+    assert (gui.suffix, gui.noarch) == ("-editor", True) and "%{_bindir}/a-editor" in gui.files
+    assert "%{_datadir}/%{name}/" in gui.files and "Requires:       python3" in gui.runtime
+    assert "%{_datadir}/applications/other.desktop" in groups[0].files  # left in the main package
+    left = rd.nocrate.split_cmake(groups, "a", ["%{_libdir}/NetworkManager/libnm-vpn-plugin-a.so",
+                                                "%{_libdir}/NetworkManager/libnm-gtk4-vpn-plugin-a-editor.so",
+                                                "%{_libdir}/x/other.so"])
+    assert left == ["%{_libdir}/x/other.so"]
+    nm, gnome = groups[2], groups[3]
+    assert (nm.arg, gnome.arg) == ("-n NetworkManager-a", "-n NetworkManager-a-gnome")
+    assert gnome.parent == "NetworkManager-a = %{version}-%{release}"
+    spec = rd.nocrate.render_spec(name="a", version="1", summary="s", description="d", source_license="MIT",
+                                  license_summary="MIT", url="u", source="src", bins=[], license_files=["L"],
+                                  doc_files=[], groups=groups)
+    assert "%package -n NetworkManager-a-gnome" in spec and "%files -n NetworkManager-a\n" in spec
+    assert "%package editor\nSummary:        Desktop launcher a-editor of a\nBuildArch:      noarch\nRequires:       %{name} = " in spec

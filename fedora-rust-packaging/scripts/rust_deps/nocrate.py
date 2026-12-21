@@ -94,6 +94,15 @@ class Group:
     install: list[str] = field(default_factory=list)  # extra %install lines
     files: list[str] = field(default_factory=list)  # extra %files lines
     check: list[str] = field(default_factory=list)  # %check lines
+    full_name: str | None = None  # a package not named %{name}-SUFFIX (%package -n)
+    parent: str | None = None  # the package it requires, default the main one
+    noarch: bool = False
+    runtime: list[str] = field(default_factory=list)  # Requires/Recommends lines
+
+    @property
+    def arg(self) -> str:
+        """What follows %package/%files/%description: empty for the main package."""
+        return f"-n {self.full_name}" if self.full_name else self.suffix.removeprefix("-")
 
 
 def classify_bin(name: str) -> str:
@@ -189,7 +198,10 @@ def artifact_lines(kind: str, path: str) -> tuple[list[str], list[str], list[str
 def selinux_group(name: str, modules: list[str]) -> Group:
     """The -selinux subpackage (Fedora's SELinux policy module packaging): build with the devel Makefile,
     install the compressed module, load and relabel in scriptlets."""
-    g = Group("-selinux", f"SELinux policy module of {name}", selinux=modules)
+    g = Group("-selinux", f"SELinux policy module of {name}", selinux=modules, noarch=True,
+              parent="%{name} = %{version}-%{release}")
+    g.runtime = ["Requires:       selinux-policy-%{selinuxtype}", "Requires(post): selinux-policy-%{selinuxtype}",
+                 "%{?selinux_requires}"]
     g.requires = ["selinux-policy-devel", "bzip2"]
     pkgs = "%{_datadir}/selinux/packages/%{selinuxtype}"
     for te in modules:
@@ -200,9 +212,57 @@ def selinux_group(name: str, modules: list[str]) -> Group:
     return g
 
 
-def apply_artifacts(groups: list[Group], name: str, found: dict[str, list[str]], skip_dir: str | None) -> list[Group]:
+def gui_group(root: Path, name: str, desktop: str) -> Group | None:
+    """The subpackage of a desktop entry whose Exec command is a script beside it (with its Python package
+    directories); None when the entry launches something this tree does not hold."""
+    m = re.search(r"^Exec=(\S+)", (root / desktop).read_text(errors="replace"), re.M)
+    parent = (root / desktop).parent
+    if not m or not (script := parent / m.group(1)).is_file():
+        return None
+    cmd, rel = m.group(1), Path(desktop).parent
+    g = Group(f"-{cmd.removeprefix(name + '-') if cmd.startswith(name + '-') else 'gui'}", f"Desktop launcher {cmd} of {name}")
+    req, ins, files, chk = artifact_lines("desktop", desktop)
+    g.requires, g.install, g.files, g.check = list(req), list(ins), list(files), list(chk)
+    g.install.append(f"install -Dpm 0755 {rel / cmd} %{{buildroot}}%{{_bindir}}/{cmd}")
+    g.files.append(f"%{{_bindir}}/{cmd}")
+    shebang = script.read_text(errors="replace").splitlines()[:1]
+    if shebang and (i := re.match(r"#!\s*(?:/usr/bin/env\s+)?(?:\S*/)?(python3?|bash|sh)\b", shebang[0])):
+        g.noarch = i.group(1).startswith("python")
+        g.runtime.append("Requires:       python3" if g.noarch else f"Requires:       /bin/{i.group(1)}")
+    for d in sorted(parent.iterdir()):
+        if d.is_dir() and (d / "__init__.py").is_file():
+            dest = f"%{{buildroot}}%{{_datadir}}/%{{name}}/{d.name}"
+            g.install += [f"# FIXME: check that {cmd} finds its {d.name} package in %{{_datadir}}/%{{name}}",
+                          f"install -d -m 0755 {dest}", f"install -pm 0644 {rel / d.name}/*.py -t {dest}"]
+            if "%{_datadir}/%{name}/" not in g.files:
+                g.files.append("%{_datadir}/%{name}/")
+    return g
+
+
+def split_cmake(groups: list[Group], name: str, files: list[str]) -> list[str]:
+    """Move a NetworkManager VPN plugin out of the main package, as Fedora packages them: NetworkManager-NAME
+    for the plugin, NetworkManager-NAME-gnome for its editor modules (the file names have gtk or editor in them).
+    Returns the files left for the main package."""
+    plugin = [f for f in files if re.search(r"/libnm-[^/]*vpn-plugin", f)]
+    if not plugin:
+        return files
+    editors = [f for f in plugin if re.search(r"gtk|editor", Path(f).name)]
+    core = [f for f in plugin if f not in editors]
+    nm = f"NetworkManager-{name}"
+    if core:
+        g = Group("-nm", f"NetworkManager VPN plugin for {name}", files=core, full_name=nm, runtime=["Requires:       NetworkManager"])
+        groups.append(g)
+    if editors:
+        groups.append(Group("-nm-gnome", f"NetworkManager VPN plugin for {name}: editor modules", files=editors,
+                            full_name=f"{nm}-gnome", parent=f"{nm} = %{{version}}-%{{release}}" if core else None))
+    return [f for f in files if f not in plugin]
+
+
+def apply_artifacts(groups: list[Group], name: str, found: dict[str, list[str]], skip_dir: str | None,
+                    root: Path | None = None) -> list[Group]:
     """Give the main package the files with one right place, and add a -selinux package for policy modules.
-    skip_dir: a CMake subproject, whose own install rules ship its files."""
+    skip_dir: a CMake subproject, whose own install rules ship its files.
+    root: given with --split, so that a desktop launcher gets its own package."""
     main = groups[0]
 
     def inside(path: str) -> bool:
@@ -213,6 +273,9 @@ def apply_artifacts(groups: list[Group], name: str, found: dict[str, list[str]],
             if inside(path):
                 continue
             if (lines := artifact_lines(kind, path)) is None:
+                continue
+            if kind == "desktop" and root and (gui := gui_group(root, name, path)):
+                groups = [*groups, gui]  # --split: the launcher and its entry get their own package
                 continue
             req, ins, files, chk = lines
             main.requires += [r for r in req if r not in main.requires]
@@ -250,22 +313,22 @@ def render_group(g: Group, split: bool) -> tuple[list[str], list[str], list[str]
         install.append(f"install -Dpm 0644 {u} -t %{{buildroot}}%{{_unitdir}}")
         files.append(f"%{{_unitdir}}/{Path(u).name}")
     if g.sysusers:
-        install.append(f"%sysusers_create_package %{{name}} {g.sysusers}")
+        install.append(f"install -Dpm 0644 {g.sysusers} %{{buildroot}}%{{_sysusersdir}}/%{{name}}.conf")  # the macro reads a Source at parse time
         files.append("%{_sysusersdir}/%{name}.conf")
     if g.tmpfiles:
-        install.append(f"%tmpfiles_create_package %{{name}} {g.tmpfiles}")
+        install.append(f"install -Dpm 0644 {g.tmpfiles} %{{buildroot}}%{{_tmpfilesdir}}/%{{name}}.conf")
         files.append("%{_tmpfilesdir}/%{name}.conf")
     install += g.install
     files += g.files
-    if not g.suffix:
+    if not g.arg:
         return [], install, files, []
-    sfx = g.suffix.removeprefix("-")
+    sfx = g.arg
     section = [
         f"%package {sfx}",
         f"Summary:        {g.summary}",
-        *(["BuildArch:      noarch", "Requires:       %{name} = %{version}-%{release}",
-           "Requires:       selinux-policy-%{selinuxtype}", "Requires(post): selinux-policy-%{selinuxtype}",
-           "%{?selinux_requires}"] if g.selinux else ["Requires:       %{name}%{?_isa} = %{version}-%{release}"]),
+        *(["BuildArch:      noarch"] if g.noarch else []),
+        f"Requires:       {g.parent or '%{name}' + ('' if g.noarch else '%{?_isa}') + ' = %{version}-%{release}'}",
+        *g.runtime,
         *(["%{?systemd_requires}"] if g.units else []),
         "",
         f"%description {sfx}",
@@ -529,7 +592,7 @@ def render_spec(
               *(x for g in groups for x in g.check), ""]
     for g, (_, _, files, _) in zip(groups, rendered):
         lines += [
-            "%files" + (f" {g.suffix.removeprefix('-')}" if g.suffix else ""),
+            f"%files {g.arg}".rstrip(),
             *(f"%license {f}" for f in license_files),
             "%license LICENSE.dependencies",
             *(["%license cargo-vendor.txt"] if vendor else []),
@@ -622,13 +685,16 @@ def cmd_project(args) -> None:
     bin_to_pkg = {b: p["name"] for b, p in bins.items()}
     groups = (propose_layout(name, summary or "FIXME", bin_to_pkg, found) if args.split
               else [Group("", summary or "FIXME", bins=sorted(bin_to_pkg))])
-    groups = apply_artifacts(groups, name, found, args.cmake)
+    groups = apply_artifacts(groups, name, found, args.cmake, root if args.split else None)
     cmake = None
     if args.cmake:
         if not (root / args.cmake / "CMakeLists.txt").is_file():
             util.die(f"{root / args.cmake}: no CMakeLists.txt (--cmake takes a directory of the project)")
         cmake = cmake_info(root, args.cmake)
         cmake.files = cmake_trial_install(root, cmake)
+        n_installed = len(cmake.files or [])
+        if args.split and cmake.files:
+            cmake.files = split_cmake(groups, name, cmake.files)
     system = system_crates_manifest(root, args.refresh, args.target) if args.vendor else []
     # without --vendor the crate()-devel packages bring the C libraries they link
     native, native_unknown = native_requires(manifest, scope) if args.vendor else ([], [])
@@ -674,7 +740,7 @@ def cmd_project(args) -> None:
     if cmake:
         util.action(
             f"{name}: check {cmake.dir}'s BuildRequires and options"
-            + (f"; its {len(cmake.files)} installed files are in %files" if cmake.files is not None
+            + (f"; its {n_installed} installed files are in %files" if cmake.files is not None
                else "; its files could not be found: list them in %files"))
     elif found.get("cmake"):
         util.info(f"   CMake subprojects: {', '.join(found['cmake'])} (--cmake DIR builds one)")

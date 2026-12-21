@@ -1064,6 +1064,15 @@ configuration, documentation sources and `cdylib` targets stay in the
 deliverables comment. Files under the `--cmake` directory are left to its
 install rules.
 
+With `--split`, a desktop entry whose `Exec` command is a script beside it
+gets its own package (`-editor` when the command is `NAME-editor`, else
+`-gui`; noarch with `Requires: python3` for a Python script), together with
+the script and its sibling Python package directories (a FIXME asks you to
+check where the script looks for them). A NetworkManager VPN plugin among the
+`--cmake` files becomes `NetworkManager-NAME` (`libnm-*vpn-plugin*.so`) and
+`NetworkManager-NAME-gnome` (the `gtk`/`editor` modules), as Fedora packages
+them. Other CMake files stay in the main package.
+
 With `--vendor`, the C libraries the linked `-sys` crates need become
 BuildRequires, read from their Cargo `links` key (`ssl` gives
 `pkgconfig(openssl)`, `z` gives `pkgconfig(zlib)`, ...); `bindgen` gives
